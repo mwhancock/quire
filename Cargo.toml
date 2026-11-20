@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/quire-core",
+    "crates/quire-sim-tests",
+    # Uncomment once ESP32-C3 Rust toolchain & esp-hal dependencies are set up:
+    # "firmware/x4-quire",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
