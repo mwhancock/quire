@@ -2,4 +2,9 @@
 extern crate alloc;
 
 pub mod cache;
+pub mod epub;
 pub mod grid;
+pub mod hardcover;
+pub mod image_ops;
+pub mod layout;
+pub mod transfer;

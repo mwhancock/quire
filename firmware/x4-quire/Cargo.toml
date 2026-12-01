@@ -1,0 +1,56 @@
+[package]
+name = "x4-quire"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Built separately from the host workspace (different target, no_std + esp-hal).
+# Build from this directory: `cargo build --release`.
+[workspace]
+
+[[bin]]
+name = "x4-quire"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# On-device verification suite (VERIFICATION.md DEVICE checks) instead of the
+# bring-up button test: `cargo run --release --features diag`.
+diag = []
+# Adds SPI-3: overwrites and restores SD block 1. Scratch cards only.
+diag-sd-write = ["diag"]
+
+[dependencies]
+# HAL for ESP32-C3. `unstable` is required for ADC (`analog::adc`) and `delay::Delay`.
+esp-hal = { version = "1.2.2", features = ["esp32c3", "unstable"] }
+# App descriptor required by the ESP-IDF 2nd-stage bootloader that espflash flashes.
+esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32c3"] }
+# Panic handler with backtrace over the USB-serial-JTAG console.
+esp-backtrace = { version = "0.20.0", features = ["esp32c3", "panic-handler", "println"] }
+# `println!` over USB-serial-JTAG / UART for the button test readout.
+esp-println = { version = "0.18.0", features = ["esp32c3"] }
+# Shared-SPI device wrappers (SSD1677 + microSD on one bus, per-device CS).
+embedded-hal-bus = "0.3.0"
+# Traits used by the display driver (SpiDevice, OutputPin, InputPin, DelayNs).
+embedded-hal = "1.0.0"
+# `nb::block!` for `Adc::read_oneshot`, which returns `nb::Result`.
+nb = "1.1.0"
+# Text drawing for the splash/readout screens (mono fonts, no alloc).
+embedded-graphics = "0.8.2"
+# Gives the shared SPI `RefCell` a `'static` lifetime without `static mut`.
+static_cell = "2.1.1"
+
+[profile.dev]
+# Unoptimized esp-hal code is too slow/large; keep debug builds usable.
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+debug-assertions = false
+incremental = false
+lto = "fat"
+opt-level = "s"
+overflow-checks = false

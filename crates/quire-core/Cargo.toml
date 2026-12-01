@@ -9,6 +9,10 @@ std = []
 
 [dependencies]
 # Add minimal, verified dependencies one slice at a time.
+# no_std streaming DEFLATE (EPUB entries); alloc-free core API only.
+miniz_oxide = { version = "0.9", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
+# Test fixtures only: compress synthetic EPUB entries.
+miniz_oxide = { version = "0.9", features = ["with-alloc"] }

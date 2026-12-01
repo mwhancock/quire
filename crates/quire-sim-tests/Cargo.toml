@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 quire-core = { path = "../quire-core" }
 tempfile = "3"
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
