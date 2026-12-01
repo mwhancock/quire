@@ -1,0 +1,8 @@
+# Build output (workspace and firmware)
+target/
+
+# direnv cache
+.direnv/
+
+# Local device logs
+*.log
