@@ -19,6 +19,9 @@ pub const PROGRESS_FILES: [&str; 2] = ["PROGA.BIN", "PROGB.BIN"];
 /// Hardcover offline queue slots, directly under `STATE_DIR`.
 pub const SYNC_FILES: [&str; 2] = ["SYNCA.BIN", "SYNCB.BIN"];
 
+/// Last-read book slots, directly under `STATE_DIR`.
+pub const LAST_FILES: [&str; 2] = ["LASTA.BIN", "LASTB.BIN"];
+
 /// Bytes hashed from each end of a book.
 pub const ID_SPAN: u64 = 64 * 1024;
 
@@ -182,6 +185,7 @@ mod tests {
         let mut names = vec![STATE_DIR, CACHE_DIR, META_FILE, COVER_FILE];
         names.extend(PROGRESS_FILES);
         names.extend(SYNC_FILES);
+        names.extend(LAST_FILES);
         let layout = layout_file_name(u16::MAX);
         names.push(&layout);
         for n in names {

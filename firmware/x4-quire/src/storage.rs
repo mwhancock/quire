@@ -17,7 +17,7 @@ use quire_core::library::{self, DirSource, Entry, ScanStats};
 use quire_core::store::BookId;
 
 use crate::board::{spi_config, SharedSpiDevice, SpiBus, DISPLAY_SPI_HZ};
-use crate::progress::ProgressStore;
+use crate::progress::{LastRead, LastStore, ProgressStore};
 
 /// SD identification-mode clock limit.
 const INIT_HZ: u32 = 400_000;
@@ -115,6 +115,16 @@ impl Card {
     ) -> Result<(), StorageError> {
         store
             .save(&self.volumes, self.root, progress)
+            .map_err(|_| StorageError::Fat)
+    }
+
+    pub fn load_last(&self) -> Result<(LastStore, Option<LastRead>), StorageError> {
+        LastStore::load(&self.volumes, self.root).map_err(|_| StorageError::Fat)
+    }
+
+    pub fn save_last(&self, store: &mut LastStore, last: &LastRead) -> Result<(), StorageError> {
+        store
+            .save(&self.volumes, self.root, last)
             .map_err(|_| StorageError::Fat)
     }
 

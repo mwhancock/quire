@@ -2,6 +2,8 @@
 //!
 //! Needs `mkfs.fat` and `fsck.fat` (dosfstools) on PATH.
 
+extern crate alloc;
+
 #[path = "../../../firmware/x4-quire/src/progress.rs"]
 mod progress;
 
@@ -13,7 +15,7 @@ use embedded_sdmmc::{
     Block, BlockCount, BlockDevice, BlockIdx, Mode, RawDirectory, TimeSource, Timestamp, VolumeIdx,
     VolumeManager,
 };
-use progress::ProgressStore;
+use progress::{LastRead, LastStore, ProgressStore};
 use quire_core::cache::ReadingProgress;
 
 const PART_START: usize = 2048;
@@ -297,5 +299,62 @@ fn saving_works_when_the_root_folder_is_full_and_must_grow() {
         assert_eq!(load(&image, [9; 16]), Some(at(5)), "{files}");
         keep_file_is_intact(&image);
         fsck(&image);
+    }
+}
+
+fn last(path: &str, reopening: bool) -> LastRead {
+    LastRead {
+        path: path.into(),
+        reopening,
+    }
+}
+
+fn load_last(image: &Image) -> Option<LastRead> {
+    mounted(image, 0, |v, root| {
+        LastStore::load(v, root).expect("readable").1
+    })
+}
+
+fn save_last(image: &Image, record: &LastRead, writes: usize) -> bool {
+    mounted(image, writes, |v, root| {
+        LastStore::load(v, root)
+            .and_then(|(mut store, _)| store.save(v, root, record))
+            .is_ok()
+    })
+}
+
+#[test]
+fn the_last_read_book_is_remembered_beside_positions() {
+    let image: Image = Rc::new(RefCell::new(new_card()));
+    assert_eq!(load_last(&image), None);
+    // Longer then shorter: a stale tail must not matter.
+    for record in [
+        last("GWYNNE~1/ATIMEO~1.EPU", false),
+        last("DUST.EPU", true),
+        last("DUST.EPU", false),
+    ] {
+        assert!(save_last(&image, &record, usize::MAX));
+        assert_eq!(load_last(&image), Some(record));
+    }
+    assert!(save(&image, [1; 16], 3, usize::MAX));
+    assert_eq!(load(&image, [1; 16]), Some(at(3)));
+    assert_eq!(load_last(&image), Some(last("DUST.EPU", false)));
+    assert!(!save_last(&image, &last(&"A".repeat(97), false), usize::MAX));
+    keep_file_is_intact(&image);
+    fsck(&image);
+
+    // A cut during an overwrite keeps the old or the new record.
+    let new = last("OTHER.EPU", false);
+    for writes in 0.. {
+        let copy: Image = Rc::new(RefCell::new(image.borrow().clone()));
+        let finished = save_last(&copy, &new, writes);
+        let got = load_last(&copy);
+        assert!(
+            got == Some(new.clone()) || got == Some(last("DUST.EPU", false)),
+            "{writes}: {got:?}"
+        );
+        if finished {
+            break;
+        }
     }
 }

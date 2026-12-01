@@ -2,6 +2,8 @@
 //!
 //! List: Up/Down move one book, Left/Right one screen, Select opens.
 //! Reading: Right/Down turn forward, Left/Up back, Back returns to the list.
+//! Holding Power, or leaving the device idle, switches it off showing the
+//! cover of the book last read.
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::fmt::Write;
@@ -18,14 +20,16 @@ use embedded_sdmmc::ShortFileName;
 use esp_hal::time::{Duration, Instant};
 use esp_println::println;
 use quire_core::booklist::{self, Move};
-use quire_core::epub::Shared;
+use quire_core::epub::{ByteRead, Epub, Shared};
 use quire_core::layout::PageItem;
-use quire_core::picture::{self, Tones};
+use quire_core::picture::{self, PictureError, Tones};
 use quire_core::reader::Reader;
 use quire_core::text;
 
 use crate::board::{Board, Button};
+use crate::last_book::LastBook;
 use crate::display::{self, Pending, Ssd1677, HEIGHT, WIDTH};
+use crate::power;
 use crate::session::Session;
 use crate::storage::{self, BookFile, Card};
 use crate::{Epd, LineBuf, FRAMEBUFFER};
@@ -44,12 +48,17 @@ const DISPLAY_IDLE_POWER_OFF: Duration = Duration::from_millis(3000);
 /// (CrossPoint's default). 21 partials looked bad in VERIFICATION.md DSP-3.
 const UPDATES_PER_CLEAN: u32 = 15;
 
+/// Hold the power button this long to switch off.
+const POWER_HOLD: Duration = Duration::from_millis(600);
+/// Switch off after this long without a button press.
+const IDLE_OFF: Duration = Duration::from_secs(10 * 60);
+
 const SCREEN: Rectangle = Rectangle::new(Point::new(0, 0), Size::new(WIDTH, HEIGHT));
 
-struct Book {
-    label: String,
-    dir: Vec<ShortFileName>,
-    file: ShortFileName,
+pub(crate) struct Book {
+    pub label: String,
+    pub dir: Vec<ShortFileName>,
+    pub file: ShortFileName,
 }
 
 pub fn run(board: Board) -> ! {
@@ -60,6 +69,8 @@ pub fn run(board: Board) -> ! {
         sd_cs,
         buttons: mut keys,
         delay,
+        mut power_latch,
+        lpwr,
         ..
     } = board;
 
@@ -98,13 +109,25 @@ pub fn run(board: Board) -> ! {
     // The panel takes 0.5 s (partial) to 4 s (full) per refresh, so it is
     // never waited on: buttons keep being sampled, and every move made in the
     // meantime is shown by the next refresh.
-    let mut selected = 0;
+    // Reopen the book read last, as if Select had been pressed on it.
+    let (mut remembered, reopen) = LastBook::load(card.as_ref(), &books);
+    let mut selected = reopen.map_or(0, |(index, _)| index);
     // The open book, or why the last one could not be opened or turned.
-    let mut reading: Option<Reading> = None;
+    let mut reading: Option<Reading> = match reopen {
+        Some((_, true)) => Some(Reading::Opening),
+        _ => None,
+    };
     // Bumped whenever the screen content changes.
     let mut version: u32 = 1;
     let mut shown: u32 = 0;
     let mut opening = false;
+    // Whose cover the sleep screen shows.
+    let mut last_read: Option<usize> = None;
+    let mut last_press = Instant::now();
+    // Since when the power button has been held. It only counts once it has
+    // been seen released: it may still be down from switching on.
+    let mut power_held: Option<Instant> = None;
+    let mut power_armed = false;
     let mut in_flight: Option<(Pending, Instant)> = None;
     let mut partials: u32 = 0;
     let mut powered_since: Option<Instant> = None;
@@ -113,6 +136,7 @@ pub fn run(board: Board) -> ! {
         let tick = Instant::now();
 
         for button in keys.poll().into_iter().flatten() {
+            last_press = Instant::now();
             let raw = keys.raw();
             println!(
                 "press: {} (ladder1={} ladder2={} power_high={})",
@@ -176,6 +200,17 @@ pub fn run(board: Board) -> ! {
                     _ => {}
                 },
             }
+        }
+
+        if keys.raw().power_level_high {
+            power_armed = true;
+            power_held = None;
+        } else if power_armed {
+            power_held.get_or_insert_with(Instant::now);
+        }
+        if power_held.is_some_and(|t| t.elapsed() >= POWER_HOLD) || last_press.elapsed() >= IDLE_OFF
+        {
+            break;
         }
 
         if let Some((pending, started)) = in_flight.take() {
@@ -250,10 +285,14 @@ pub fn run(board: Board) -> ! {
         // Load while the panel shows "Opening..."; nothing is drawn here.
         if opening {
             opening = false;
+            last_read = Some(selected);
             reading = Some(match &card {
                 Some(card) => open_book(card, &books[selected]),
                 None => Reading::Failed("No SD card"),
             });
+            if matches!(reading, Some(Reading::Open(_))) {
+                remembered.opened(card.as_ref(), &books[selected]);
+            }
             version = version.wrapping_add(1);
         }
 
@@ -262,6 +301,78 @@ pub fn run(board: Board) -> ! {
             session.fill(|| tick.elapsed() >= POLL_INTERVAL);
         }
         while tick.elapsed() < POLL_INTERVAL {}
+    }
+
+    // ── Switching off ──────────────────────────────────────────────────────
+    if let Some((pending, _)) = in_flight.take() {
+        let _ = epd.finish(pending);
+    }
+    if let Some(Reading::Open(session)) = &mut reading {
+        session.save();
+    }
+    // Closes the book, freeing its memory for the cover.
+    drop(reading);
+    let book = last_read.and_then(|i| books.get(i));
+    let shown_cover = match (&card, book) {
+        (Some(card), Some(book)) => show_cover(&mut epd, card, book),
+        _ => false,
+    };
+    if !shown_cover {
+        let title = book.map_or("QUIRE", |b| b.label.as_str());
+        draw_sleep_text(&mut epd, title);
+        if let Err(e) = epd.refresh_full() {
+            println!("display refresh failed: {e:?}");
+        }
+    }
+    if let Err(e) = epd.sleep() {
+        println!("display sleep failed: {e:?}");
+    }
+    power::off(keys.power_pin(), &mut power_latch, lpwr)
+}
+
+/// Fill the screen with the book's cover in four gray levels. `false` if it
+/// has none that can be drawn.
+fn show_cover(epd: &mut Epd, card: &Card, book: &Book) -> bool {
+    let Ok(file) = card.open(&book.dir, &book.file) else {
+        return false;
+    };
+    let Ok(mut epub) = Epub::open(file) else {
+        return false;
+    };
+    let Some(path) = epub
+        .metadata
+        .cover
+        .clone()
+        .filter(|p| picture::is_jpeg_name(p))
+    else {
+        return false;
+    };
+    let area = Rectangle::new(Point::new(0, 0), Size::new(WIDTH, HEIGHT));
+    let started = Instant::now();
+    for high in [false, true] {
+        epd.clear_buffer(BinaryColor::Off);
+        let Ok(entry) = epub.open_entry(&path) else {
+            return false;
+        };
+        if draw_picture(epd, entry, area, high).is_err() {
+            return false;
+        }
+        if let Err(e) = epd.write_gray_plane(high) {
+            println!("display write failed: {e:?}");
+            return false;
+        }
+    }
+    let result = epd.start_gray().and_then(|pending| epd.finish(pending));
+    println!("cover: {result:?} in {} ms", started.elapsed().as_millis());
+    result.is_ok()
+}
+
+fn draw_sleep_text(epd: &mut Epd, title: &str) {
+    epd.clear_buffer(BinaryColor::Off);
+    let ink = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
+    let cx = (WIDTH / 2) as i32;
+    for (text, y) in [(title, 380), ("sleeping", 420)] {
+        let _ = Text::with_alignment(text, Point::new(cx, y), ink, Alignment::Center).draw(epd);
     }
 }
 
@@ -401,8 +512,9 @@ fn draw_page(epd: &mut Epd, reader: &mut Reader<Shared<BookFile<'_>>>, high: boo
             PageItem::Image { x, y, w, h, path } => {
                 let at = Point::new((*x).into(), (*y).into());
                 let size = Size::new((*w).into(), (*h).into());
-                if !draw_picture(epd, reader, path, at, size, high) {
-                    draw_placeholder(epd, Rectangle::new(at, size));
+                let area = Rectangle::new(at, size);
+                if !draw_page_picture(epd, reader, path, area, high) {
+                    draw_placeholder(epd, area);
                 }
             }
         }
@@ -437,13 +549,13 @@ fn draw_page(epd: &mut Epd, reader: &mut Reader<Shared<BookFile<'_>>>, high: boo
     .draw(epd);
 }
 
-/// Decode a picture straight into the framebuffer. `false` if it cannot be.
-fn draw_picture(
+/// Decode a picture on a page straight into the framebuffer. `false` if it
+/// cannot be.
+fn draw_page_picture(
     epd: &mut Epd,
     reader: &mut Reader<Shared<BookFile<'_>>>,
     path: &str,
-    at: Point,
-    size: Size,
+    area: Rectangle,
     high: bool,
 ) -> bool {
     /// Free heap needed to also decompress a picture while decoding it.
@@ -452,7 +564,6 @@ fn draw_picture(
     if !picture::is_jpeg_name(path) {
         return false;
     }
-    let started = Instant::now();
     let book = reader.epub();
     if book.is_deflated(path) != Ok(false) && esp_alloc::HEAP.free() < INFLATE_HEADROOM {
         println!("picture skipped: not enough memory");
@@ -461,6 +572,18 @@ fn draw_picture(
     let Ok(entry) = book.open_entry(path) else {
         return false;
     };
+    draw_picture(epd, entry, area, high).is_ok()
+}
+
+/// Draw one bit plane of a JPEG, fitted and centred in `area`.
+fn draw_picture(
+    epd: &mut Epd,
+    entry: impl ByteRead,
+    area: Rectangle,
+    high: bool,
+) -> Result<(), PictureError> {
+    let (at, size) = (area.top_left, area.size);
+    let started = Instant::now();
     let result = picture::draw_jpeg(
         entry,
         size.width as u16,
@@ -483,7 +606,7 @@ fn draw_picture(
         size.height,
         started.elapsed().as_millis()
     );
-    result.is_ok()
+    result
 }
 
 fn draw_placeholder(epd: &mut Epd, area: Rectangle) {

@@ -5,6 +5,7 @@
 //! - EPD:  CS=GPIO21, DC=GPIO4, RST=GPIO5, BUSY=GPIO6
 //! - SD:   CS=GPIO12
 //! - Buttons: resistor ladders on ADC1 GPIO1 / GPIO2, power on GPIO3
+//! - Battery power latch: GPIO13 (see `power.rs`)
 //! - Power sense: battery divider on ADC1 GPIO0, USB detect on GPIO20
 
 use core::cell::RefCell;
@@ -14,7 +15,7 @@ use esp_hal::{
     analog::adc::{Adc, AdcCalBasic, AdcConfig, AdcPin, Attenuation},
     delay::Delay,
     gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
-    peripherals::{Peripherals, ADC1, GPIO0, GPIO1, GPIO2},
+    peripherals::{Peripherals, ADC1, GPIO0, GPIO1, GPIO2, LPWR},
     spi::{
         master::{Config as SpiConfig, Spi},
         Mode,
@@ -70,11 +71,21 @@ pub struct Board {
     pub usb_detect: Input<'static>,
     pub buttons: Buttons,
     pub delay: Delay,
+    /// Keeps the battery connected while high.
+    #[allow(dead_code)] // the diag build never powers off
+    pub power_latch: Output<'static>,
+    #[allow(dead_code)]
+    pub lpwr: LPWR<'static>,
 }
 
 impl Board {
     pub fn new(p: Peripherals) -> Self {
         let delay = Delay::new();
+
+        // First, so a short press of the power button is enough to stay on.
+        // A hold left over from sleeping on USB must be released to drive it.
+        let mut power_latch = Output::new(p.GPIO13, Level::High, OutputConfig::default());
+        power_latch.set_pad_hold(false);
 
         let spi = Spi::new(p.SPI2, spi_config(DISPLAY_SPI_HZ))
             .expect("SPI2 config")
@@ -121,6 +132,8 @@ impl Board {
             usb_detect,
             buttons: Buttons::new(adc, ladder1, ladder2, battery, power),
             delay,
+            power_latch,
+            lpwr: p.LPWR,
         }
     }
 }
@@ -191,6 +204,12 @@ impl Buttons {
             self.state[1].update(decode_ladder(l2, &LADDER2_KEYS)),
             self.state[2].update(power),
         ]
+    }
+
+    /// The power button's pin, for arming it to wake from sleep.
+    #[allow(dead_code)] // the diag build never powers off
+    pub fn power_pin(&mut self) -> &mut Input<'static> {
+        &mut self.power
     }
 
     pub fn raw(&self) -> RawButtons {

@@ -141,6 +141,9 @@ pub fn run(board: Board, fb: &'static mut [u8; BUFFER_LEN]) -> ! {
         usb_detect,
         buttons,
         delay,
+        // Held so the battery stays connected.
+        power_latch: _power_latch,
+        ..
     } = board;
     let epd = Ssd1677::new(
         display_spi,

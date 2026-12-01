@@ -397,7 +397,7 @@ where
     }
 
     /// Deep sleep (RAM retained only by our framebuffer). Needs `init()` to wake.
-    #[allow(dead_code)] // for power-button handling
+    #[allow(dead_code)] // not used by every build
     pub fn sleep(&mut self) -> Result<(), Error<SPI::Error>> {
         self.power_off()?;
         self.command(cmd::DEEP_SLEEP, &[0x01])?;

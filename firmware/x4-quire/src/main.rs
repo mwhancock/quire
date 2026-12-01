@@ -16,8 +16,10 @@ mod board;
 mod diag;
 mod display;
 mod gray_lut;
+mod last_book;
 mod input;
 mod library_screen;
+mod power;
 mod progress;
 #[cfg(feature = "diag")]
 mod mem;

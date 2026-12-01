@@ -40,3 +40,7 @@
 10. **Pictures:**
     - JPEG only, decoded by a vendored `tjpgd-rs` 0.1.0 (`third_party/tjpgd-rs/QUIRE.md`), shrunk and Floyd-Steinberg dithered row by row straight into the framebuffer, in four gray levels on pages with pictures (waveform in `firmware/x4-quire/src/gray_lut.rs`, copied from FreeInk/CrossPoint; the following update is a half refresh) (`quire-core/src/picture.rs`). Nothing is cached on the card yet.
     - Page slots are sized from the JPEG header. Other formats show a placeholder.
+
+11. **Power:**
+    - Hold Power 0.6 s, or 10 minutes without a press, to switch off. The position is saved, the last-read book's cover is drawn in gray, then GPIO13 (battery latch) is driven low and the chip enters deep sleep for the USB case (`firmware/x4-quire/src/power.rs`, as CrossPoint does).
+    - Waking is a fresh boot into the book list.
