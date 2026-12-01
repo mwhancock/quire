@@ -42,9 +42,9 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 static FRAMEBUFFER: ConstStaticCell<[u8; BUFFER_LEN]> = ConstStaticCell::new([0xFF; BUFFER_LEN]);
 
-/// Heap for `quire-core`; the stack gets what is left (about 100 KB).
+/// Heap for `quire-core`; the stack gets what is left (about 70 KB).
 #[cfg(not(feature = "diag"))]
-const HEAP_BYTES: usize = 160 * 1024;
+const HEAP_BYTES: usize = 192 * 1024;
 
 #[main]
 fn main() -> ! {

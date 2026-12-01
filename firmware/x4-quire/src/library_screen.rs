@@ -18,6 +18,7 @@ use embedded_sdmmc::ShortFileName;
 use esp_hal::time::{Duration, Instant};
 use esp_println::println;
 use quire_core::booklist::{self, Move};
+use quire_core::epub::Shared;
 use quire_core::layout::PageItem;
 use quire_core::reader::Reader;
 use quire_core::text;
@@ -241,6 +242,10 @@ pub fn run(board: Board) -> ! {
             version = version.wrapping_add(1);
         }
 
+        // Spend the rest of the tick getting pages ready ahead of the reader.
+        if let Some(Reading::Open(session)) = &mut reading {
+            session.fill(|| tick.elapsed() >= POLL_INTERVAL);
+        }
         while tick.elapsed() < POLL_INTERVAL {}
     }
 }
@@ -332,7 +337,7 @@ fn draw_notice(epd: &mut Epd, title: &str, notice: &str) {
     }
 }
 
-fn draw_page(epd: &mut Epd, reader: &Reader<BookFile<'_>>) {
+fn draw_page(epd: &mut Epd, reader: &Reader<Shared<BookFile<'_>>>) {
     /// Baseline of the 10x20 font within a `LINE_H` line.
     const BASELINE: i32 = 17;
 
@@ -370,12 +375,15 @@ fn draw_page(epd: &mut Epd, reader: &Reader<BookFile<'_>>) {
     let mut footer = LineBuf::new();
     let _ = write!(
         footer,
-        "part {}/{}   page {}/{}",
+        "part {}/{}   page {}",
         reader.chapter() + 1,
         reader.chapter_count(),
-        reader.page() + 1,
-        reader.page_count()
+        reader.page() + 1
     );
+    // The total is known once the chapter has been laid out to its end.
+    if let Some(total) = reader.page_count() {
+        let _ = write!(footer, "/{total}");
+    }
     let _ = Text::with_alignment(
         footer.as_str(),
         Point::new((WIDTH / 2) as i32, HEIGHT as i32 - 8),

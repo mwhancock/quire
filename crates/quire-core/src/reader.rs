@@ -1,17 +1,23 @@
-//! Page-by-page reading with bounded memory.
+//! Page-by-page reading through a sliding window of laid-out pages.
 //!
-//! Only a few pages around the current one are held. Turning past them
-//! re-paginates the chapter from the EPUB (until layouts are cached on SD).
+//! The window holds a few pages behind the current one and more ahead of it,
+//! regardless of chapter boundaries. The chapter being laid out stays open
+//! just past the end of the window, so reading forward never re-reads
+//! anything: call [`Reader::work`] when idle to top the window up in small
+//! steps. Only paging back past the window re-paginates (until layouts are
+//! cached on the SD card).
 
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 
-use crate::epub::{Epub, EpubError, Source};
+use crate::epub::{ChapterParser, EntryReader, Epub, EpubError, Source};
 use crate::layout::{LayoutConfig, LayoutError, Page, Paginator};
 use crate::text::MonoMetrics;
 
-/// Pages kept before and after the one asked for.
-const BEHIND: usize = 4;
-const AHEAD: usize = 8;
+/// Pages kept behind the current one.
+pub const BEHIND: usize = 5;
+/// Pages [`Reader::work`] keeps ready ahead of the current one.
+pub const AHEAD: usize = 10;
 
 /// Which page of a chapter to move to.
 #[derive(Clone, Copy, Debug)]
@@ -23,69 +29,38 @@ enum Target {
     Saved { page: usize, offset: u32 },
 }
 
-/// A run of consecutive pages collected while a chapter is paginated.
-#[derive(Default)]
-struct Window {
-    first: usize,
-    pages: VecDeque<Page>,
-    /// The page the target resolved to so far.
-    chosen: usize,
-    /// A saved page matched exactly; later pages cannot replace it.
-    exact: bool,
-}
-
-impl Window {
-    /// Offer page `index` (in order from 0).
-    fn offer(&mut self, index: usize, page: Page, target: Target) {
-        let is_target = match target {
-            Target::Page(t) => index <= t,
-            Target::Last => true,
-            Target::Saved { page: saved, offset } => {
-                if self.exact {
-                    false
-                } else if index == saved && page.start_offset == offset {
-                    self.exact = true;
-                    true
-                } else {
-                    index == 0 || page.start_offset <= offset
-                }
-            }
-        };
-        if is_target {
-            self.chosen = index;
-            self.pages.push_back(page);
-            // Keep `BEHIND` pages before the newest candidate.
-            while self.pages.len() > BEHIND + 1 {
-                self.pages.pop_front();
-            }
-            self.first = index + 1 - self.pages.len();
-        } else if index <= self.chosen + AHEAD {
-            self.pages.push_back(page);
-        }
-    }
-
-    fn get(&self, index: usize) -> Option<&Page> {
-        self.pages.get(index.checked_sub(self.first)?)
-    }
-
-    fn clear(&mut self) {
-        self.first = 0;
-        self.chosen = 0;
-        self.exact = false;
-        self.pages.clear();
-    }
-}
-
-pub struct Reader<S: Source> {
-    epub: Epub<S>,
-    pager: Paginator<MonoMetrics>,
-    window: Window,
+struct Held {
     chapter: usize,
-    page: usize,
-    page_count: usize,
+    /// Page number within its chapter.
+    index: usize,
+    page: Page,
 }
 
-impl<S: Source> Reader<S> {
+/// A chapter that is part-way through being paginated.
+struct Stream<S: Source> {
+    chapter: usize,
+    tokens: ChapterParser<EntryReader<S>>,
+    pager: Paginator<MonoMetrics>,
+    emitted: usize,
+}
+
+pub struct Reader<S: Source + Clone> {
+    epub: Epub<S>,
+    cfg: LayoutConfig,
+    window: VecDeque<Held>,
+    /// Index of the current page in `window`.
+    cur: usize,
+    stream: Option<Stream<S>>,
+    /// Chapter to open once `stream` is finished.
+    next_chapter: usize,
+    /// Page count of each chapter that has been paginated to its end.
+    counts: Vec<Option<u16>>,
+    /// Why the window cannot be extended; reported when the reader gets there.
+    error: Option<LayoutError>,
+    reloads: u32,
+}
+
+impl<S: Source + Clone> Reader<S> {
     /// Open at the first page that has any content.
     pub fn new(epub: Epub<S>, cfg: LayoutConfig) -> Result<Self, LayoutError> {
         let mut r = Self::empty(epub, cfg)?;
@@ -109,13 +84,20 @@ impl<S: Source> Reader<S> {
     }
 
     fn empty(epub: Epub<S>, cfg: LayoutConfig) -> Result<Self, LayoutError> {
+        // Reject a bad configuration up front.
+        Paginator::with_metrics(cfg, MonoMetrics)?;
+        let mut counts = Vec::new();
+        counts.resize(epub.spine.len(), None);
         Ok(Self {
             epub,
-            pager: Paginator::with_metrics(cfg, MonoMetrics)?,
-            window: Window::default(),
-            chapter: 0,
-            page: 0,
-            page_count: 0,
+            cfg,
+            window: VecDeque::new(),
+            cur: 0,
+            stream: None,
+            next_chapter: 0,
+            counts,
+            error: None,
+            reloads: 0,
         })
     }
 
@@ -129,157 +111,212 @@ impl<S: Source> Reader<S> {
         Err(EpubError::Missing("readable text").into())
     }
 
-    /// Paginate `chapter` and move to `target`.
-    /// `false` if the chapter is empty; the position is then unchanged but
-    /// no page is held.
-    fn load(&mut self, chapter: usize, target: Target) -> Result<bool, LayoutError> {
-        // Free the old pages before allocating the decompressor.
-        self.window.clear();
-        let window = &mut self.window;
-        let mut index = 0;
-        let mut tokens = self.epub.chapter(chapter)?;
-        let count = self.pager.paginate(&mut tokens, &mut |p| {
-            window.offer(index, p, target);
-            index += 1;
-        })? as usize;
-        if count == 0 {
-            return Ok(false);
+    /// One small unit of pagination: open the next chapter, or feed one token
+    /// to the open one. `false` at the end of the book.
+    fn advance(&mut self) -> Result<bool, LayoutError> {
+        let result = self.try_advance();
+        if let Err(e) = result {
+            self.stream = None;
+            self.error = Some(e);
         }
-        self.chapter = chapter;
-        self.page_count = count;
-        self.page = window.chosen.min(count - 1);
+        result
+    }
+
+    fn try_advance(&mut self) -> Result<bool, LayoutError> {
+        let Some(stream) = &mut self.stream else {
+            let chapter = self.next_chapter;
+            if chapter >= self.chapter_count() {
+                return Ok(false);
+            }
+            self.stream = Some(Stream {
+                chapter,
+                tokens: self.epub.chapter_stream(chapter)?,
+                pager: Paginator::with_metrics(self.cfg, MonoMetrics)?,
+                emitted: 0,
+            });
+            self.next_chapter += 1;
+            return Ok(true);
+        };
+
+        let Stream {
+            chapter,
+            tokens,
+            pager,
+            emitted,
+        } = stream;
+        let window = &mut self.window;
+        let mut sink = |page| {
+            window.push_back(Held {
+                chapter: *chapter,
+                index: *emitted,
+                page,
+            });
+            *emitted += 1;
+        };
+        let finished = match tokens.next_token()? {
+            Some(token) => {
+                pager.push(&token, &mut sink);
+                false
+            }
+            None => {
+                pager.finish(&mut sink);
+                true
+            }
+        };
+        let count = u16::try_from(*emitted).map_err(|_| LayoutError::TooManyPages)?;
+        if finished {
+            self.counts[*chapter] = Some(count);
+            // Frees the decompressor before the next chapter allocates one.
+            self.stream = None;
+        }
         Ok(true)
     }
 
-    fn show(&mut self, page: usize) -> Result<(), LayoutError> {
-        if self.window.get(page).is_some() {
-            self.page = page;
-        } else {
-            self.load(self.chapter, Target::Page(page))?;
+    /// Discard the window and paginate `chapter` as far as `target`.
+    /// `false` if the chapter has no pages.
+    fn load(&mut self, chapter: usize, target: Target) -> Result<bool, LayoutError> {
+        self.window.clear();
+        self.stream = None;
+        self.error = None;
+        self.cur = 0;
+        self.next_chapter = chapter;
+        self.reloads += 1;
+        self.advance()?;
+
+        // Pages examined so far, and whether a saved page matched exactly.
+        let (mut seen, mut exact) = (0, false);
+        loop {
+            let mut decided = false;
+            while seen < self.window.len() {
+                let held = &self.window[seen];
+                let (index, start) = (held.index, held.page.start_offset);
+                let is_target = match target {
+                    Target::Page(t) => {
+                        decided |= index >= t;
+                        index <= t
+                    }
+                    Target::Last => true,
+                    Target::Saved { page, offset } => {
+                        let here = !exact && index == page && start == offset;
+                        exact |= here;
+                        decided |= exact || start > offset;
+                        here || (!exact && (index == 0 || start <= offset))
+                    }
+                };
+                if is_target {
+                    self.cur = seen;
+                    seen -= self.trim();
+                }
+                seen += 1;
+            }
+            // `stream` is gone once the chapter has been read to its end.
+            if decided || self.stream.is_none() {
+                break;
+            }
+            self.advance()?;
         }
-        Ok(())
+        Ok(!self.window.is_empty())
+    }
+
+    /// Drop pages more than `BEHIND` behind; returns how many.
+    fn trim(&mut self) -> usize {
+        let excess = self.cur.saturating_sub(BEHIND);
+        self.window.drain(..excess);
+        self.cur -= excess;
+        excess
+    }
+
+    /// Pages ready after the current one.
+    pub fn ahead(&self) -> usize {
+        self.window.len().saturating_sub(self.cur + 1)
+    }
+
+    /// Do one small step of filling the window. Returns `true` if there is
+    /// more to do. Never changes the current page.
+    pub fn work(&mut self) -> bool {
+        if self.error.is_some() || self.ahead() >= AHEAD {
+            return false;
+        }
+        // A failure is kept and reported by `forward` when reached.
+        matches!(self.advance(), Ok(true)) && self.ahead() < AHEAD
     }
 
     /// Turn forward, skipping empty chapters. `false` at the end of the book.
     pub fn forward(&mut self) -> Result<bool, LayoutError> {
-        if self.page + 1 < self.page_count {
-            self.show(self.page + 1)?;
-            return Ok(true);
-        }
-        for chapter in self.chapter + 1..self.chapter_count() {
-            if self.load(chapter, Target::Page(0))? {
+        loop {
+            if self.cur + 1 < self.window.len() {
+                self.cur += 1;
+                self.trim();
                 return Ok(true);
             }
+            if let Some(e) = self.error {
+                return Err(e);
+            }
+            if !self.advance()? {
+                return Ok(false);
+            }
         }
-        self.restore()?;
-        Ok(false)
     }
 
     /// Turn back. `false` at the start of the book.
     pub fn back(&mut self) -> Result<bool, LayoutError> {
-        if self.page > 0 {
-            self.show(self.page - 1)?;
+        if self.cur > 0 {
+            self.cur -= 1;
             return Ok(true);
         }
-        for chapter in (0..self.chapter).rev() {
-            if self.load(chapter, Target::Last)? {
+        let Some((chapter, index)) = self.window.front().map(|h| (h.chapter, h.index)) else {
+            return Ok(false);
+        };
+        if index > 0 {
+            return self.load(chapter, Target::Page(index - 1));
+        }
+        for earlier in (0..chapter).rev() {
+            if self.load(earlier, Target::Last)? {
                 return Ok(true);
             }
         }
-        self.restore()?;
+        // Nothing earlier has pages: come back (a no-op for chapter 0).
+        if self.window.front().map(|h| h.chapter) != Some(chapter) {
+            self.load(chapter, Target::Page(0))?;
+        }
         Ok(false)
     }
 
-    /// Reload the current page if a search for another chapter dropped it.
-    fn restore(&mut self) -> Result<(), LayoutError> {
-        if self.window.get(self.page).is_none() {
-            self.load(self.chapter, Target::Page(self.page))?;
-        }
-        Ok(())
+    fn held(&self) -> Option<&Held> {
+        self.window.get(self.cur)
     }
 
     /// `None` only after a failed turn.
     pub fn current(&self) -> Option<&Page> {
-        self.window.get(self.page)
+        self.held().map(|h| &h.page)
     }
 
     pub fn chapter(&self) -> usize {
-        self.chapter
+        self.held().map_or(0, |h| h.chapter)
     }
 
     pub fn chapter_count(&self) -> usize {
         self.epub.spine.len()
     }
 
+    /// Page number within the chapter, from 0.
     pub fn page(&self) -> usize {
-        self.page
+        self.held().map_or(0, |h| h.index)
     }
 
-    pub fn page_count(&self) -> usize {
-        self.page_count
+    /// Pages in this chapter, once it has been paginated to the end.
+    pub fn page_count(&self) -> Option<usize> {
+        self.counts.get(self.chapter())?.map(usize::from)
     }
 
     /// `(chapter, page, text offset)` to save; `None` after a failed turn.
     pub fn position(&self) -> Option<(usize, usize, u32)> {
-        Some((self.chapter, self.page, self.current()?.start_offset))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn collect(total: usize, target: Target) -> Window {
-        let mut w = Window::default();
-        for i in 0..total {
-            let page = Page {
-                start_offset: i as u32,
-                ..Page::default()
-            };
-            w.offer(i, page, target);
-        }
-        w
+        let h = self.held()?;
+        Some((h.chapter, h.index, h.page.start_offset))
     }
 
-    fn held(w: &Window) -> (u32, u32) {
-        (
-            w.pages.front().unwrap().start_offset,
-            w.pages.back().unwrap().start_offset,
-        )
-    }
-
-    #[test]
-    fn window_surrounds_the_target_and_stays_bounded() {
-        for (target, range) in [
-            (Target::Page(0), (0, 8)),
-            (Target::Page(50), (46, 58)),
-            (Target::Last, (95, 99)),
-        ] {
-            let w = collect(100, target);
-            assert_eq!(held(&w), range, "{target:?}");
-            assert_eq!(w.first as u32, range.0);
-            assert_eq!(w.get(range.0 as usize).unwrap().start_offset, range.0);
-            assert!(w.pages.len() <= BEHIND + 1 + AHEAD);
-        }
-        assert!(collect(100, Target::Page(50)).get(45).is_none());
-        assert!(collect(100, Target::Page(50)).get(59).is_none());
-    }
-
-    #[test]
-    fn a_saved_position_resolves_by_page_then_offset() {
-        // Page i starts at offset i in `collect`.
-        let at = |page, offset| collect(100, Target::Saved { page, offset });
-        assert_eq!(at(50, 50).chosen, 50);
-        // Layout changed: the offset wins over the page number.
-        assert_eq!(at(7, 50).chosen, 50);
-        assert_eq!(held(&at(7, 50)), (46, 58));
-        assert_eq!(at(0, 500).chosen, 99);
-
-        // Several pages can share an offset (images): the page number decides.
-        let mut w = Window::default();
-        for i in 0..20 {
-            w.offer(i, Page::default(), Target::Saved { page: 6, offset: 0 });
-        }
-        assert_eq!((w.chosen, w.first, w.pages.len()), (6, 2, 13));
+    /// Times the window was rebuilt, including on opening.
+    pub fn reloads(&self) -> u32 {
+        self.reloads
     }
 }

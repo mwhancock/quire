@@ -3,7 +3,7 @@
 use esp_hal::time::{Duration, Instant};
 use esp_println::println;
 use quire_core::cache::ReadingProgress;
-use quire_core::epub::Epub;
+use quire_core::epub::{Epub, Shared};
 use quire_core::layout::LayoutConfig;
 use quire_core::reader::Reader;
 use quire_core::store;
@@ -15,8 +15,11 @@ use crate::storage::{BookFile, Card};
 /// the way of quick page turns; at most this much is lost on power-off.
 const SAVE_AFTER_IDLE: Duration = Duration::from_millis(2000);
 
+/// A background step this slow is logged.
+const SLOW_STEP_MS: u64 = 40;
+
 pub struct Session<'a> {
-    pub reader: Reader<BookFile<'a>>,
+    pub reader: Reader<Shared<BookFile<'a>>>,
     card: &'a Card,
     /// `None` if the card's saved state could not be read: never overwrite it.
     progress: Option<ProgressStore>,
@@ -41,7 +44,7 @@ impl<'a> Session<'a> {
         println!("progress: {saved:?}");
 
         let cfg = LayoutConfig::default();
-        let reader = Epub::open(file)
+        let reader = Epub::open(Shared::new(file))
             .map_err(Into::into)
             .and_then(|epub| match saved {
                 Some(p) => {
@@ -67,6 +70,22 @@ impl<'a> Session<'a> {
 
     pub fn turned(&mut self) {
         self.last_turn = Some(Instant::now());
+    }
+
+    /// Prepare pages ahead until `deadline` passes or enough are ready.
+    pub fn fill(&mut self, deadline: impl Fn() -> bool) {
+        while !deadline() {
+            let started = Instant::now();
+            let more = self.reader.work();
+            // Buttons are not read during a step; note any slow one.
+            let ms = started.elapsed().as_millis();
+            if ms >= SLOW_STEP_MS {
+                println!("fill: one step took {ms} ms ({} ahead)", self.reader.ahead());
+            }
+            if !more {
+                break;
+            }
+        }
     }
 
     /// Call regularly; saves after a pause in reading.

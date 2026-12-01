@@ -31,3 +31,8 @@
    - `firmware/x4-quire/src/progress.rs` is the only code that writes to the card, and only inside `QUIRE/CACHE/<book>/`.
    - Saved after 2 s without a page turn and on Back, so quick turning is never delayed by card writes.
    - A power cut during first-time folder creation can leave a broken folder. It is detected (no `.` entry) and never written through.
+
+9. **Sliding Page Window:**
+   - Keep 5 pages behind and 10 ahead, across chapter breaks. The chapter being laid out stays open (decompressor included) so forward reading never re-reads it; it is topped up between button polls.
+   - Paging back past the window re-paginates that chapter.
+   - Heap is 192 KB: the worst book peaked at 117 KB in host tests, on top of the book list.

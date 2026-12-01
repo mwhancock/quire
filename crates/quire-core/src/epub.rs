@@ -9,6 +9,8 @@
 //! no CSS. Entry CRCs are not verified.
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
+use core::cell::RefCell;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -64,7 +66,41 @@ pub trait Source {
     }
 }
 
+impl<T: Source + ?Sized> Source for &mut T {
+    fn len(&self) -> u64 {
+        (**self).len()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, EpubError> {
+        (**self).read_at(offset, buf)
+    }
+}
+
+/// A cloneable handle to one source, for streams that outlive a borrow.
+pub struct Shared<S>(Rc<RefCell<S>>);
+
+impl<S: Source> Shared<S> {
+    pub fn new(source: S) -> Self {
+        Self(Rc::new(RefCell::new(source)))
+    }
+}
+
+impl<S> Clone for Shared<S> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<S: Source> Source for Shared<S> {
+    fn len(&self) -> u64 {
+        self.0.borrow().len()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, EpubError> {
+        self.0.borrow_mut().read_at(offset, buf)
+    }
+}
+
 /// In-memory source.
+#[derive(Clone, Copy)]
 pub struct SliceSource<'a>(pub &'a [u8]);
 
 impl Source for SliceSource<'_> {
@@ -240,9 +276,10 @@ struct Inflater {
     done: bool,
 }
 
-/// Streaming reader over one archive entry (stored or deflated).
-pub struct EntryReader<'a, S: Source> {
-    src: &'a mut S,
+/// Streaming reader over one archive entry (stored or deflated). `S` is
+/// usually `&mut` the archive's source, or an owned handle to it.
+pub struct EntryReader<S: Source> {
+    src: S,
     /// Next compressed byte offset in the archive.
     pos: u64,
     /// Compressed bytes not yet pulled from the source.
@@ -251,8 +288,8 @@ pub struct EntryReader<'a, S: Source> {
     infl: Option<Box<Inflater>>,
 }
 
-impl<'a, S: Source> EntryReader<'a, S> {
-    pub fn new(src: &'a mut S, e: &ZipEntry) -> Result<Self, EpubError> {
+impl<S: Source> EntryReader<S> {
+    pub fn new(mut src: S, e: &ZipEntry) -> Result<Self, EpubError> {
         let mut h = [0u8; 30];
         src.read_exact_at(e.local_offset as u64, &mut h)?;
         if u32le(&h, 0) != SIG_LOC {
@@ -280,7 +317,7 @@ impl<'a, S: Source> EntryReader<'a, S> {
     }
 }
 
-impl<S: Source> ByteRead for EntryReader<'_, S> {
+impl<S: Source> ByteRead for EntryReader<S> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, EpubError> {
         if buf.is_empty() {
             return Ok(0);
@@ -933,7 +970,7 @@ impl<S: Source> Epub<S> {
     }
 
     /// Open an archive entry by path for streaming.
-    pub fn open_entry(&mut self, path: &str) -> Result<EntryReader<'_, S>, EpubError> {
+    pub fn open_entry(&mut self, path: &str) -> Result<EntryReader<&mut S>, EpubError> {
         let e = self.zip.find(&mut self.src, path)?.ok_or(EpubError::Missing("entry"))?;
         EntryReader::new(&mut self.src, &e)
     }
@@ -945,11 +982,29 @@ impl<S: Source> Epub<S> {
     }
 
     /// Token stream for spine item `index`.
-    pub fn chapter(&mut self, index: usize) -> Result<ChapterParser<EntryReader<'_, S>>, EpubError> {
+    pub fn chapter(&mut self, index: usize) -> Result<ChapterParser<EntryReader<&mut S>>, EpubError> {
         let path = self.spine.get(index).ok_or(EpubError::BadIndex)?.path.clone();
         let base = String::from(dir_of(&path));
         let rd = self.open_entry(&path)?;
         Ok(ChapterParser::new(rd, base))
+    }
+}
+
+impl<S: Source + Clone> Epub<S> {
+    /// Like [`Epub::chapter`], but the stream owns its own handle to the
+    /// source, so it can be kept and resumed later.
+    pub fn chapter_stream(
+        &mut self,
+        index: usize,
+    ) -> Result<ChapterParser<EntryReader<S>>, EpubError> {
+        let path = &self.spine.get(index).ok_or(EpubError::BadIndex)?.path;
+        let entry = self
+            .zip
+            .find(&mut self.src, path)?
+            .ok_or(EpubError::Missing("entry"))?;
+        let base = String::from(dir_of(path));
+        let reader = EntryReader::new(self.src.clone(), &entry)?;
+        Ok(ChapterParser::new(reader, base))
     }
 }
 
