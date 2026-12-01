@@ -11,6 +11,9 @@ std = []
 # Add minimal, verified dependencies one slice at a time.
 # no_std streaming DEFLATE (EPUB entries); alloc-free core API only.
 miniz_oxide = { version = "0.9", default-features = false }
+# Baseline JPEG decoding in a small fixed workspace (vendored, see QUIRE.md).
+tjpgd-rs = { path = "../../third_party/tjpgd-rs" }
+embedded-io = { version = "0.7.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

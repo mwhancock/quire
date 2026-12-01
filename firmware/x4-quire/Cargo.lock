@@ -1123,7 +1123,9 @@ dependencies = [
 name = "quire-core"
 version = "0.1.0"
 dependencies = [
+ "embedded-io 0.7.1",
  "miniz_oxide",
+ "tjpgd-rs",
 ]
 
 [[package]]
@@ -1407,6 +1409,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tjpgd-rs"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "embedded-io 0.7.1",
 ]
 
 [[package]]

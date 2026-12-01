@@ -22,6 +22,8 @@ use embedded_hal::{
     spi::SpiDevice,
 };
 
+use crate::gray_lut::FACTORY_GRAY;
+
 /// Portrait size exposed to the rest of the firmware.
 pub const WIDTH: u32 = 480;
 pub const HEIGHT: u32 = 800;
@@ -50,6 +52,10 @@ mod cmd {
     pub const UPDATE_CTRL2: u8 = 0x22;
     pub const WRITE_RAM_BW: u8 = 0x24;
     pub const WRITE_RAM_PREV: u8 = 0x26;
+    pub const WRITE_LUT: u8 = 0x32;
+    pub const GATE_VOLTAGE: u8 = 0x03;
+    pub const SOURCE_VOLTAGE: u8 = 0x04;
+    pub const WRITE_VCOM: u8 = 0x2C;
     pub const BORDER_WAVEFORM: u8 = 0x3C;
     pub const RAM_X_RANGE: u8 = 0x44;
     pub const RAM_Y_RANGE: u8 = 0x45;
@@ -138,6 +144,8 @@ pub struct Ssd1677<'a, SPI, DC, RST, BUSY, D> {
     delay: D,
     buf: &'a mut [u8; BUFFER_LEN],
     asleep: bool,
+    /// The panel shows a gray image, which a differential update can't follow.
+    gray_on_panel: bool,
 }
 
 impl<'a, SPI, DC, RST, BUSY, D> Ssd1677<'a, SPI, DC, RST, BUSY, D>
@@ -164,6 +172,7 @@ where
             delay,
             buf,
             asleep: true,
+            gray_on_panel: false,
         }
     }
 
@@ -222,6 +231,7 @@ where
     /// `refresh_full` without waiting for the panel.
     pub fn start_full(&mut self) -> Result<Pending, Error<SPI::Error>> {
         self.ensure_awake()?;
+        self.gray_on_panel = false;
         let win = NativeWindow::FULL;
         self.write_window(cmd::WRITE_RAM_BW, win)?;
         // Seed the "previous" RAM so the next partial refresh diffs correctly.
@@ -244,6 +254,7 @@ where
     #[allow(dead_code)] // the diag build measures the full waveform only
     pub fn start_half(&mut self) -> Result<Pending, Error<SPI::Error>> {
         self.ensure_awake()?;
+        self.gray_on_panel = false;
         let win = NativeWindow::FULL;
         self.write_window(cmd::WRITE_RAM_BW, win)?;
         self.write_window(cmd::WRITE_RAM_PREV, win)?;
@@ -279,6 +290,10 @@ where
         let Some(win) = NativeWindow::from_portrait(area) else {
             return Ok(None);
         };
+        // Only a whole-panel clean can replace a gray image.
+        if self.gray_on_panel {
+            return self.start_half().map(Some);
+        }
         self.ensure_awake()?;
         self.write_window(cmd::WRITE_RAM_BW, win)?;
         // Use RAM 0x26 normally (as the previous image).
@@ -291,6 +306,58 @@ where
             timeout_ms: PARTIAL_REFRESH_TIMEOUT_MS,
             what: "partial refresh",
         }))
+    }
+
+    // ── Four-level gray ─────────────────────────────────────────────────────
+    //
+    // Draw the frame twice, giving each pixel bit 0 and then bit 1 of its
+    // level (0 = black .. 3 = white), and send each as a plane before calling
+    // `start_gray`. Black-and-white content is the same in both.
+
+    /// Send the framebuffer as the low (`false`) or high (`true`) bit plane.
+    #[allow(dead_code)] // not used by the diag build
+    pub fn write_gray_plane(&mut self, high: bool) -> Result<(), Error<SPI::Error>> {
+        self.ensure_awake()?;
+        let ram = if high {
+            cmd::WRITE_RAM_PREV
+        } else {
+            cmd::WRITE_RAM_BW
+        };
+        self.set_ram_window(NativeWindow::FULL)?;
+        self.command(ram, &[])?;
+        self.dc.set_high().map_err(|_| Error::Pin)?;
+        // The waveform takes 11 as black, the inverse of the level bits.
+        let mut chunk = [0u8; 128];
+        for part in self.buf.chunks(chunk.len()) {
+            for (out, &byte) in chunk.iter_mut().zip(part) {
+                *out = !byte;
+            }
+            self.spi.write(&chunk[..part.len()]).map_err(Error::Spi)?;
+        }
+        Ok(())
+    }
+
+    /// Show the two planes. Sequence and waveform as CrossPoint's X4 driver
+    /// (`Ssd1677Driver::displayGray`, factory mode).
+    #[allow(dead_code)] // not used by the diag build
+    pub fn start_gray(&mut self) -> Result<Pending, Error<SPI::Error>> {
+        let (waveform, volts) = FACTORY_GRAY.split_at(105);
+        self.command(cmd::WRITE_LUT, waveform)?;
+        self.command(cmd::GATE_VOLTAGE, &volts[..1])?;
+        self.command(cmd::SOURCE_VOLTAGE, &volts[1..4])?;
+        self.command(cmd::WRITE_VCOM, &volts[4..])?;
+        self.command(cmd::BORDER_WAVEFORM, &[0xC0])?;
+        // Use both RAMs (undo a clean's bypass of RAM 0x26).
+        self.command(cmd::UPDATE_CTRL1, &[0x00, 0x00])?;
+        // Clock and analog on, display with the waveform just loaded.
+        self.command(cmd::UPDATE_CTRL2, &[0xCC])?;
+        self.command(cmd::MASTER_ACTIVATION, &[])?;
+        self.gray_on_panel = true;
+        Ok(Pending {
+            sync_prev: None,
+            timeout_ms: FULL_REFRESH_TIMEOUT_MS,
+            what: "gray refresh",
+        })
     }
 
     /// Turn off the clock and analog supply left on by `refresh_partial`.

@@ -36,3 +36,7 @@
    - Keep 5 pages behind and 10 ahead, across chapter breaks. The chapter being laid out stays open (decompressor included) so forward reading never re-reads it; it is topped up between button polls.
    - Paging back past the window re-paginates that chapter.
    - Heap is 192 KB: the worst book peaked at 117 KB in host tests, on top of the book list.
+
+10. **Pictures:**
+    - JPEG only, decoded by a vendored `tjpgd-rs` 0.1.0 (`third_party/tjpgd-rs/QUIRE.md`), shrunk and Floyd-Steinberg dithered row by row straight into the framebuffer, in four gray levels on pages with pictures (waveform in `firmware/x4-quire/src/gray_lut.rs`, copied from FreeInk/CrossPoint; the following update is a half refresh) (`quire-core/src/picture.rs`). Nothing is cached on the card yet.
+    - Page slots are sized from the JPEG header. Other formats show a placeholder.

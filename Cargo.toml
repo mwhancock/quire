@@ -10,3 +10,7 @@ members = [
 [workspace.package]
 edition = "2021"
 license = "MIT"
+
+# Its arithmetic may overflow on damaged JPEGs (third_party/tjpgd-rs/QUIRE.md).
+[profile.dev.package.tjpgd-rs]
+overflow-checks = false

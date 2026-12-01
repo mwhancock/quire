@@ -203,3 +203,39 @@ fn a_changed_layout_resumes_at_the_saved_text() {
         }
     }
 }
+
+#[test]
+fn a_picture_gets_a_slot_matching_its_real_shape() {
+    use quire_core::layout::PageItem;
+    use quire_core::picture::{draw_jpeg, Tones};
+    const JPEG: &[u8] = include_bytes!("../../quire-core/tests/assets/split_gray.jpg");
+
+    let opf = r#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata/>
+<manifest><item id="c" href="t/c.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine><itemref idref="c"/></spine></package>"#;
+    let container = r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#;
+    // The markup lies about the size.
+    let chapter = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<img src="../i/p.jpg" width="400" height="400"/></body></html>"#;
+    for deflated in [false, true] {
+        let book = common::zip(&[
+            ("META-INF/container.xml", container.as_bytes(), true),
+            ("c.opf", opf.as_bytes(), true),
+            ("t/c.xhtml", chapter.as_bytes(), true),
+            ("i/p.jpg", JPEG, deflated),
+        ]);
+        let mut r = Reader::new(open(&book), LayoutConfig::default()).unwrap();
+        let page = r.current().unwrap().clone();
+        let [PageItem::Image { w, h, path, .. }] = &page.items[..] else {
+            panic!("{page:?}");
+        };
+        assert_eq!((*w, *h), (64, 48));
+
+        assert_eq!(r.epub().is_deflated(path).unwrap(), deflated);
+        let mut pixels = 0;
+        let entry = r.epub().open_entry(path).unwrap();
+        draw_jpeg(entry, *w, *h, Tones::Two, &mut |_, _, _| pixels += 1).unwrap();
+        assert_eq!(pixels, 64 * 48);
+    }
+}

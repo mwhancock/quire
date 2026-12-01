@@ -975,6 +975,12 @@ impl<S: Source> Epub<S> {
         EntryReader::new(&mut self.src, &e)
     }
 
+    /// Whether reading an entry needs a decompressor (about 44 KB of heap).
+    pub fn is_deflated(&mut self, path: &str) -> Result<bool, EpubError> {
+        let e = self.zip.find(&mut self.src, path)?.ok_or(EpubError::Missing("entry"))?;
+        Ok(e.method != 0)
+    }
+
     /// Uncompressed size of an entry (e.g. to bound image decoding).
     pub fn entry_size(&mut self, path: &str) -> Result<u32, EpubError> {
         let e = self.zip.find(&mut self.src, path)?.ok_or(EpubError::Missing("entry"))?;

@@ -15,6 +15,7 @@ mod board;
 #[cfg(feature = "diag")]
 mod diag;
 mod display;
+mod gray_lut;
 mod input;
 mod library_screen;
 mod progress;

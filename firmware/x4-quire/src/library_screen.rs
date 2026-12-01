@@ -20,11 +20,12 @@ use esp_println::println;
 use quire_core::booklist::{self, Move};
 use quire_core::epub::Shared;
 use quire_core::layout::PageItem;
+use quire_core::picture::{self, Tones};
 use quire_core::reader::Reader;
 use quire_core::text;
 
 use crate::board::{Board, Button};
-use crate::display::{Pending, Ssd1677, HEIGHT, WIDTH};
+use crate::display::{self, Pending, Ssd1677, HEIGHT, WIDTH};
 use crate::session::Session;
 use crate::storage::{self, BookFile, Card};
 use crate::{Epd, LineBuf, FRAMEBUFFER};
@@ -190,9 +191,23 @@ pub fn run(board: Board) -> ! {
                 powered_since = powered_since.map(|_| Instant::now());
             }
         } else if shown != version {
-            match &reading {
+            // Pages with pictures are shown in four gray levels.
+            if let Some(Reading::Open(session)) = &mut reading {
+                if has_picture(&session.reader) {
+                    match show_gray(&mut epd, &mut session.reader) {
+                        Ok(p) => in_flight = Some((p, Instant::now())),
+                        Err(e) => println!("gray refresh failed: {e:?}"),
+                    }
+                    // The panel stays powered; the next update is a clean.
+                    powered_since = Some(Instant::now());
+                    partials = 0;
+                    shown = version;
+                    continue;
+                }
+            }
+            match &mut reading {
                 None => draw_list(&mut epd, &books, selected, message.as_str()),
-                Some(Reading::Open(session)) => draw_page(&mut epd, &session.reader),
+                Some(Reading::Open(session)) => draw_page(&mut epd, &mut session.reader, false),
                 Some(Reading::Opening) => {
                     draw_notice(&mut epd, &books[selected].label, "Opening...");
                     opening = true;
@@ -337,14 +352,38 @@ fn draw_notice(epd: &mut Epd, title: &str, notice: &str) {
     }
 }
 
-fn draw_page(epd: &mut Epd, reader: &Reader<Shared<BookFile<'_>>>) {
+fn has_picture(reader: &Reader<Shared<BookFile<'_>>>) -> bool {
+    reader.current().is_some_and(|page| {
+        page.items.iter().any(|item| {
+            matches!(item, PageItem::Image { path, .. } if picture::is_jpeg_name(path))
+        })
+    })
+}
+
+/// Send the page as two bit planes and start the gray refresh.
+fn show_gray(
+    epd: &mut Epd,
+    reader: &mut Reader<Shared<BookFile<'_>>>,
+) -> Result<Pending, display::Error<impl core::fmt::Debug>> {
+    let started = Instant::now();
+    for high in [false, true] {
+        draw_page(epd, reader, high);
+        epd.write_gray_plane(high)?;
+    }
+    let pending = epd.start_gray();
+    println!("gray page prepared in {} ms", started.elapsed().as_millis());
+    pending
+}
+
+/// `high` selects the bit of each picture pixel's level to draw.
+fn draw_page(epd: &mut Epd, reader: &mut Reader<Shared<BookFile<'_>>>, high: bool) {
     /// Baseline of the 10x20 font within a `LINE_H` line.
     const BASELINE: i32 = 17;
 
     epd.clear_buffer(BinaryColor::Off);
     let ink = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
-    let outline = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
-    let Some(page) = reader.current() else {
+    // A copy, so pictures can be read from the book while drawing.
+    let Some(page) = reader.current().cloned() else {
         return;
     };
 
@@ -359,17 +398,22 @@ fn draw_page(epd: &mut Epd, reader: &Reader<Shared<BookFile<'_>>>) {
                     let _ = Text::new(&text, at + Point::new(1, 0), ink).draw(epd);
                 }
             }
-            // No image decoder yet (VERIFICATION.md F1).
-            PageItem::Image { x, y, w, h, .. } => {
-                let area = Rectangle::new(
-                    Point::new((*x).into(), (*y).into()),
-                    Size::new((*w).into(), (*h).into()),
-                );
-                let _ = area.into_styled(outline).draw(epd);
-                let _ = Text::with_alignment("[image]", area.center(), ink, Alignment::Center)
-                    .draw(epd);
+            PageItem::Image { x, y, w, h, path } => {
+                let at = Point::new((*x).into(), (*y).into());
+                let size = Size::new((*w).into(), (*h).into());
+                if !draw_picture(epd, reader, path, at, size, high) {
+                    draw_placeholder(epd, Rectangle::new(at, size));
+                }
             }
         }
+    }
+
+    // No footer over a picture that reaches into it.
+    let covered = page.items.iter().any(|item| {
+        matches!(item, PageItem::Image { y, h, .. } if u32::from(y + h) > HEIGHT - 28)
+    });
+    if covered {
+        return;
     }
 
     let mut footer = LineBuf::new();
@@ -391,4 +435,60 @@ fn draw_page(epd: &mut Epd, reader: &Reader<Shared<BookFile<'_>>>) {
         Alignment::Center,
     )
     .draw(epd);
+}
+
+/// Decode a picture straight into the framebuffer. `false` if it cannot be.
+fn draw_picture(
+    epd: &mut Epd,
+    reader: &mut Reader<Shared<BookFile<'_>>>,
+    path: &str,
+    at: Point,
+    size: Size,
+    high: bool,
+) -> bool {
+    /// Free heap needed to also decompress a picture while decoding it.
+    const INFLATE_HEADROOM: usize = 64 * 1024;
+
+    if !picture::is_jpeg_name(path) {
+        return false;
+    }
+    let started = Instant::now();
+    let book = reader.epub();
+    if book.is_deflated(path) != Ok(false) && esp_alloc::HEAP.free() < INFLATE_HEADROOM {
+        println!("picture skipped: not enough memory");
+        return false;
+    }
+    let Ok(entry) = book.open_entry(path) else {
+        return false;
+    };
+    let result = picture::draw_jpeg(
+        entry,
+        size.width as u16,
+        size.height as u16,
+        Tones::Four,
+        &mut |x, y, level| {
+            // A set bit is white in the framebuffer.
+            let colour = if level >> u8::from(high) & 1 == 0 {
+                BinaryColor::On
+            } else {
+                BinaryColor::Off
+            };
+            let (x, y) = (at.x + i32::from(x), at.y + i32::from(y));
+            epd.set_pixel(x as u32, y as u32, colour);
+        },
+    );
+    println!(
+        "picture: {}x{} {result:?} in {} ms",
+        size.width,
+        size.height,
+        started.elapsed().as_millis()
+    );
+    result.is_ok()
+}
+
+fn draw_placeholder(epd: &mut Epd, area: Rectangle) {
+    let outline = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
+    let ink = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
+    let _ = area.into_styled(outline).draw(epd);
+    let _ = Text::with_alignment("[image]", area.center(), ink, Alignment::Center).draw(epd);
 }

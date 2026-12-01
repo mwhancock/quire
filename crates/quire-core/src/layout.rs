@@ -555,18 +555,21 @@ impl<M: Metrics> Paginator<M> {
     /// aspect preserved), otherwise full width by half the content height.
     fn image_slot(&self, img: &ImageRef) -> (u16, u16) {
         let (cw, ch) = (self.cfg.content_w() as u32, self.cfg.content_h() as u32);
+        // Pictures may use the margins: shrinking one by a few percent to fit
+        // them blurs fine lines.
+        let (full_w, full_h) = (self.cfg.screen_w as u32, self.cfg.screen_h as u32);
         match (img.width, img.height) {
             (Some(w), Some(h)) => {
                 let (w, h) = (w as u32, h as u32);
                 // Scale factor = min(1, cw/w, ch/h) in integer math.
                 let (mut sw, mut sh) = (w, h);
-                if sw > cw {
-                    sh = sh * cw / sw;
-                    sw = cw;
+                if sw > full_w {
+                    sh = sh * full_w / sw;
+                    sw = full_w;
                 }
-                if sh > ch {
-                    sw = sw * ch / sh;
-                    sh = ch;
+                if sh > full_h {
+                    sw = sw * full_h / sh;
+                    sh = full_h;
                 }
                 (sw.max(1) as u16, sh.max(1) as u16)
             }
@@ -577,11 +580,27 @@ impl<M: Metrics> Paginator<M> {
     fn image<F: FnMut(Page)>(&mut self, img: &ImageRef, sink: &mut F) {
         self.end_paragraph(sink);
         let (w, h) = self.image_slot(img);
-        self.reserve(h, self.offset, sink);
-        let x = self.cfg.margin_left + (self.cfg.content_w() - w) / 2;
+        let tall = h > self.cfg.content_h();
+        if tall {
+            // Taller than the text area: a page to itself, centred on screen.
+            self.emit_page(sink);
+            self.y = (self.cfg.screen_h - h) / 2;
+            self.page.start_offset = self.offset;
+        } else {
+            self.reserve(h, self.offset, sink);
+        }
+        let x = if w > self.cfg.content_w() {
+            (self.cfg.screen_w - w) / 2
+        } else {
+            self.cfg.margin_left + (self.cfg.content_w() - w) / 2
+        };
         self.page.items.push(PageItem::Image { x, y: self.y, w, h, path: img.path.clone() });
-        self.y += h;
-        self.gap_owed = true;
+        if tall {
+            self.emit_page(sink);
+        } else {
+            self.y += h;
+            self.gap_owed = true;
+        }
     }
 
     /// Feed one token; completed pages are passed to `sink`.
@@ -850,12 +869,35 @@ mod tests {
         // Oversized attrs scale down preserving aspect; no attrs -> default slot.
         let pages = run(cfg, &[img(Some(864), Some(1600))]);
         let PageItem::Image { w, h, .. } = pages[0].items[0] else { panic!() };
-        assert!(w <= 432 && h <= 744);
+        assert!(w <= 480 && h <= 800);
         assert!((w as i32 * 1600 - h as i32 * 864).abs() < 1600 * 2);
         let pages = run(cfg, &[img(None, None)]);
         let PageItem::Image { w, h, .. } = pages[0].items[0] else { panic!() };
         assert_eq!((w, h), (432, 372));
         check_bounds(&cfg, &pages);
+    }
+
+    #[test]
+    fn page_sized_pictures_keep_their_size_and_get_a_page() {
+        let cfg = LayoutConfig::default();
+        let img = |w, h| {
+            let path = "p.jpg".into();
+            Token::Image(ImageRef { path, alt: String::new(), width: Some(w), height: Some(h) })
+        };
+        let pages = run(cfg, &[text("a"), img(480, 800), img(480, 760), text("b")]);
+        assert_eq!(pages.len(), 4);
+        for (page, (h, y)) in pages[1..3].iter().zip([(800, 0), (760, 20)]) {
+            let [PageItem::Image { x, y: top, w, h: height, .. }] = &page.items[..] else {
+                panic!("{page:?}");
+            };
+            assert_eq!((*x, *top, *w, *height), (0, y, 480, h));
+        }
+        assert!(matches!(pages[3].items[0], PageItem::Line { y: 28, .. }));
+
+        // Wider than the text but short: stays in the flow, using the margins.
+        let pages = run(cfg, &[text("a"), img(480, 257), text("b")]);
+        assert_eq!(pages.len(), 1);
+        assert!(matches!(pages[0].items[1], PageItem::Image { x: 0, w: 480, h: 257, .. }));
     }
 
     #[test]

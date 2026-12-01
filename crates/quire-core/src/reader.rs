@@ -10,8 +10,9 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::epub::{ChapterParser, EntryReader, Epub, EpubError, Source};
+use crate::epub::{ChapterParser, EntryReader, Epub, EpubError, Source, Token};
 use crate::layout::{LayoutConfig, LayoutError, Page, Paginator};
+use crate::picture;
 use crate::text::MonoMetrics;
 
 /// Pages kept behind the current one.
@@ -154,7 +155,16 @@ impl<S: Source + Clone> Reader<S> {
             *emitted += 1;
         };
         let finished = match tokens.next_token()? {
-            Some(token) => {
+            Some(mut token) => {
+                // Size the slot from the picture itself, not the markup.
+                if let Token::Image(image) = &mut token {
+                    let entry = picture::is_jpeg_name(&image.path)
+                        .then(|| self.epub.open_entry(&image.path).ok())
+                        .flatten();
+                    if let Some((w, h)) = entry.and_then(picture::jpeg_size) {
+                        (image.width, image.height) = (Some(w), Some(h));
+                    }
+                }
                 pager.push(&token, &mut sink);
                 false
             }
@@ -307,6 +317,11 @@ impl<S: Source + Clone> Reader<S> {
     /// Pages in this chapter, once it has been paginated to the end.
     pub fn page_count(&self) -> Option<usize> {
         self.counts.get(self.chapter())?.map(usize::from)
+    }
+
+    /// The book, for reading the pictures on a page.
+    pub fn epub(&mut self) -> &mut Epub<S> {
+        &mut self.epub
     }
 
     /// `(chapter, page, text offset)` to save; `None` after a failed turn.
