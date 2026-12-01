@@ -167,6 +167,7 @@ pub fn epub_without_cover() -> Vec<u8> {
 }
 
 /// Truncated EPUB (missing EOCD) — should fail with `NotZip`.
+#[allow(dead_code)] // not every test that includes this module uses it
 pub fn truncated_epub() -> Vec<u8> {
     let full = minimal_epub();
     full[..full.len() - 30].to_vec()

@@ -1,23 +1,8 @@
-//! Simulated X4 device over a `tempfile` SD card (VERIFICATION.md E2E-*).
+//! Simulated device for the upload and sync tests.
 //!
-//! The firmware has no storage/net layer yet, so this module is the
-//! executable spec of the contract those layers must implement, built only
-//! from `quire-core`:
-//!
-//! ```text
-//! <sd>/books/<name>.epub                    uploaded books
-//! <sd>/books/.upload.part                   in-flight upload (deleted on error/boot)
-//! <sd>/.quire/sync_queue.bin                Hardcover offline queue
-//! <sd>/.quire/cache/<hash>/meta.bin         BookMeta
-//! <sd>/.quire/cache/<hash>/cover.bin        CoverThumb (image or fallback)
-//! <sd>/.quire/cache/<hash>/progress.bin     ReadingProgress (atomic replace)
-//! <sd>/.quire/cache/<hash>/chNNNN.lay       LayoutHeader + page records
-//! ```
-//!
-//! Rules: every cache record is validated on read; any decode error,
-//! version mismatch, hash mismatch or layout-signature mismatch discards and
-//! rebuilds that one artifact from the EPUB (progress resets to the start).
-//! Nothing here may panic on SD contents.
+//! **Provisional:** it models the early design (`books/`, `.quire/cache/`,
+//! rename-based writes), which the firmware does not follow (DECISIONS 5-7).
+//! Only the upload and Hardcover behaviour it exercises is still intended.
 
 #![allow(dead_code)]
 

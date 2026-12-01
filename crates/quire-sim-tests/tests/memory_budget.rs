@@ -15,13 +15,13 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use quire_core::cache::CoverThumb;
-use quire_core::epub::{Epub, SliceSource};
+use quire_core::epub::{ByteRead, Epub, EpubError, SliceSource};
 use quire_core::grid;
 use quire_core::hardcover::{
     parse_book_lookup, parse_progress_response, progress_request, ProgressUpdate, ReadStatus,
     SyncQueue, MAX_QUEUE_ENTRIES,
 };
-use quire_core::image_ops::{self, DitherMode};
+use quire_core::picture::{self, Tones};
 use quire_core::layout::{LayoutConfig, Paginator};
 use quire_core::transfer::{MpParser, TransferError, WriteSink};
 use support::{common, multipart_body, rich_epub, TCP_CHUNK};
@@ -90,10 +90,6 @@ fn check(id: &str, what: &str, bytes: usize, budget: usize) {
     assert!(bytes <= budget, "{id} {what}: peak {bytes} B exceeds budget {budget} B");
 }
 
-fn gray(w: usize, h: usize) -> Vec<u8> {
-    (0..w * h).map(|i| (i % 251) as u8).collect()
-}
-
 /// Discards everything; counts bytes.
 struct NullSink(u64);
 impl WriteSink for NullSink {
@@ -115,58 +111,31 @@ const WIFI_PATH_BUDGET: usize = 8 * KB;
 
 // ------------------------------------------------------------ Image paths
 
-const COVER_BUDGET: usize = 48 * KB;
-
-fn cover_peak(dither: DitherMode) -> usize {
-    let src = gray(600, 900);
-    let (b, img) = peak(|| image_ops::scale_and_dither_cover(&src, 600, 900, dither).unwrap());
-    drop(img);
-    b
-}
-
-#[test]
-fn mem_h1_cover_thumbnail_pipeline() {
-    for (name, d) in [("threshold", DitherMode::Threshold), ("bayer4x4", DitherMode::Bayer4x4)] {
-        check("MEM-H1", &format!("cover 600x900 -> 136x204 {name} (excl. src)"), cover_peak(d), COVER_BUDGET);
+struct Bytes(&'static [u8]);
+impl ByteRead for Bytes {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, EpubError> {
+        let n = out.len().min(self.0.len());
+        out[..n].copy_from_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        Ok(n)
     }
 }
 
-#[test]
-#[ignore = "F6: Floyd-Steinberg copies the whole scaled frame into an i16 error buffer"]
-fn mem_h1_cover_thumbnail_floyd_steinberg() {
-    let b = cover_peak(DitherMode::FloydSteinberg);
-    check("MEM-H1", "cover 600x900 -> 136x204 floyd (excl. src)", b, COVER_BUDGET);
-}
+/// The largest picture in the surveyed library: a 480x800 JPEG.
+const PAGE_JPEG: &[u8] = include_bytes!("../../quire-core/tests/assets/page_480x800.jpg");
 
 #[test]
-fn mem_h1b_decoded_source_must_fit_before_scaling() {
-    // scale_and_dither needs the *whole* decoded grayscale source in RAM.
-    // This is the real limit on cover/inline image size on device (F2).
-    let worst_src = 600 * 900;
-    println!("MEM-H1b  decoded 600x900 gray source alone        = {worst_src} B");
-    assert!(worst_src > READING_OP_BUDGET, "documented: typical covers exceed the budget");
-}
-
-#[test]
-#[ignore = "F2: full-page inline image scaling allocates the whole scaled gray frame"]
-fn mem_h2_inline_image_full_page() {
-    let c = LayoutConfig::default();
-    let (bw, bh) = (c.content_w() as usize, c.content_h() as usize);
-    let src = gray(1200, 1600);
-    let (b, img) = peak(|| {
-        image_ops::scale_and_dither(&src, 1200, 1600, bw, bh, DitherMode::FloydSteinberg).unwrap()
-    });
-    drop(img);
-    check("MEM-H2", "inline 1200x1600 -> content box (excl. src)", b, READING_OP_BUDGET);
-}
-
-#[test]
-#[ignore = "F2: scaling allocates the whole scaled gray frame (432x324 = 140 KB before dithering)"]
-fn mem_h2b_inline_image_half_page() {
-    let src = gray(800, 600);
-    let (b, img) = peak(|| image_ops::scale_and_dither(&src, 800, 600, 432, 324, DitherMode::Bayer4x4).unwrap());
-    drop(img);
-    check("MEM-H2b", "inline 800x600 -> 432x324 bayer (excl. src)", b, READING_OP_BUDGET);
+fn mem_h1_picture_decoding_needs_a_band_not_the_image() {
+    // Full screen, shrunk into the text area, and down to a grid thumbnail.
+    for (w, h, tones) in [
+        (480, 800, Tones::Four),
+        (432, 744, Tones::Four),
+        (136, 204, Tones::Two),
+    ] {
+        let (b, result) = peak(|| picture::draw_jpeg(Bytes(PAGE_JPEG), w, h, tones, &mut |_, _, _| {}));
+        result.unwrap();
+        check("MEM-H1", &format!("480x800 JPEG into {w}x{h}"), b, 24 * KB);
+    }
 }
 
 // --------------------------------------------------------------- Grid
