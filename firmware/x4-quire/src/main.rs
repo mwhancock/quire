@@ -21,8 +21,12 @@ mod input;
 mod mem;
 #[cfg(feature = "diag")]
 mod sdprobe;
+mod storage;
 
 use core::fmt::Write;
+
+// The diag build uses no heap but still has to link an allocator.
+use esp_alloc as _;
 
 use embedded_graphics::{
     mono_font::{ascii::FONT_10X20, MonoTextStyle},
@@ -48,6 +52,10 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 static FRAMEBUFFER: ConstStaticCell<[u8; BUFFER_LEN]> = ConstStaticCell::new([0xFF; BUFFER_LEN]);
 
+/// Heap for `quire-core`; the stack gets what is left (about 100 KB).
+#[cfg(not(feature = "diag"))]
+const HEAP_BYTES: usize = 160 * 1024;
+
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const RAW_LOG_INTERVAL: Duration = Duration::from_millis(1000);
 /// Power the panel's analog supply down after this long without a refresh.
@@ -67,16 +75,18 @@ fn main() -> ! {
     diag::run(board, FRAMEBUFFER.take());
 
     #[cfg(not(feature = "diag"))]
-    button_test(board)
+    {
+        esp_alloc::heap_allocator!(size: HEAP_BYTES);
+        button_test(board)
+    }
 }
 
 fn button_test(board: Board) -> ! {
-    // Keep `_sd_cs` bound for the whole program: it holds SD_CS high so the
-    // card stays deselected while the display uses the shared bus.
     let Board {
+        spi_bus,
         display_spi,
         display_pins,
-        sd_cs: _sd_cs,
+        sd_cs,
         buttons: mut keys,
         delay,
         ..
@@ -92,7 +102,16 @@ fn button_test(board: Board) -> ! {
     );
     epd.init().expect("SSD1677 init");
 
-    draw_splash(&mut epd);
+    // `_card` owns SD_CS and must live as long as the display is in use.
+    let (_card, library) = storage::scan_card(spi_bus, sd_cs, delay);
+    let mut status = LineBuf::new();
+    let _ = match &library {
+        Ok(s) => write!(status, "Books found: {}", s.books),
+        Err(e) => write!(status, "SD error: {e:?}"),
+    };
+    println!("quire: {} {library:?}", status.as_str());
+
+    draw_splash(&mut epd, status.as_str());
     draw_readout(&mut epd, None, 0, keys.raw());
     epd.refresh_full().expect("full refresh");
     println!("quire: splash shown, button test running");
@@ -169,7 +188,7 @@ pub(crate) type Epd = Ssd1677<
     esp_hal::delay::Delay,
 >;
 
-fn draw_splash(epd: &mut Epd) {
+fn draw_splash(epd: &mut Epd, status: &str) {
     epd.clear_buffer(BinaryColor::Off);
     let ink = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
     let frame = PrimitiveStyle::with_stroke(BinaryColor::On, 3);
@@ -193,6 +212,7 @@ fn draw_splash(epd: &mut Epd) {
         Alignment::Center,
     )
     .draw(epd);
+    let _ = Text::with_alignment(status, Point::new(cx, 700), ink, Alignment::Center).draw(epd);
 }
 
 fn draw_readout(epd: &mut Epd, button: Option<Button>, presses: u32, raw: board::RawButtons) {

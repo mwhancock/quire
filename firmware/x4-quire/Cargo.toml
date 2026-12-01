@@ -41,6 +41,12 @@ nb = "1.1.0"
 embedded-graphics = "0.8.2"
 # Gives the shared SPI `RefCell` a `'static` lifetime without `static mut`.
 static_cell = "2.1.1"
+# Hardware-independent book logic (no_std).
+quire-core = { path = "../../crates/quire-core", default-features = false }
+# Heap, which `quire-core` needs.
+esp-alloc = { version = "0.11.0", features = ["esp32c3"] }
+# FAT on the SD card.
+embedded-sdmmc = { version = "0.10.0", default-features = false }
 
 [profile.dev]
 # Unoptimized esp-hal code is too slow/large; keep debug builds usable.

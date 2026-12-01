@@ -111,6 +111,10 @@ needed, then re-run all BTN checks.
 
 ## 2. End-to-end book & cache flow
 
+> **Out of date (DECISIONS 5-7):** the layout and rename-based writes below,
+> and in `support/mod.rs`, predate whole-card scanning, 8.3 names, two-slot
+> writes and the new book ID. Update both with the firmware storage layer.
+
 The firmware has no storage layer yet. `crates/quire-sim-tests/tests/support/mod.rs`
 is therefore the **executable contract** for `storage.rs`: SD layout, upload
 staging, index/rebuild rules and atomic progress writes. It is built only

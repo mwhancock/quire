@@ -6,7 +6,7 @@
    - `x4-quire` connects `quire-core` to X4 hardware (`esp-hal`, `SSD1677`, shared SPI SD card, ADC resistor-ladder buttons, Wi-Fi).
 
 2. **SD-First Caching (Inspired by CrossPoint / CrossInk):**
-   - Because the ESP32-C3 has ~380-400 KB SRAM and no PSRAM, store cached artifacts per book under `.quire/cache/<content_hash>/`.
+   - Because the ESP32-C3 has ~380-400 KB SRAM and no PSRAM, store cached artifacts per book under `QUIRE/CACHE/<book_id>/` (see 6).
    - Include a `CACHE_VERSION: u8` header on cached binary records so schema changes invalidate cleanly without complex migration code.
    - Stream files, images, and HTTP uploads in small bounded chunks.
 
@@ -16,3 +16,13 @@
 
 4. **On-Demand Networking:**
    - Keep Wi-Fi off during normal reading to conserve battery and free RAM. Enable only in Transfer Mode or Hardcover Sync.
+
+5. **Library = Whole Card:**
+   - Index every `.epub` on the card, in any folder, skipping dot folders and `System Volume Information` (max depth 4).
+
+6. **8.3 Names & Two-Slot Writes:**
+   - `embedded-sdmmc` cannot create long file names or rename, so everything Quire writes uses 8.3 names, and records that must survive power loss alternate between two checksummed files (`quire-core/src/store.rs`).
+   - Books uploaded over Wi-Fi get 8.3 file names; titles come from EPUB metadata.
+
+7. **Book ID From Size + Both Ends:**
+   - Hash the file size plus the first and last 64 KB, so indexing never reads whole books. An edit that changes neither is not detected.
