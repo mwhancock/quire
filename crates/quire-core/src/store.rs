@@ -19,6 +19,8 @@ pub const PROGRESS_FILES: [&str; 2] = ["PROGA.BIN", "PROGB.BIN"];
 /// Hardcover offline queue slots, directly under `STATE_DIR`.
 pub const SYNC_FILES: [&str; 2] = ["SYNCA.BIN", "SYNCB.BIN"];
 
+/// Cover thumbnails, one file per book, under `STATE_DIR`.
+pub const THUMB_DIR: &str = "THUMB";
 /// Last-read book slots, directly under `STATE_DIR`.
 pub const LAST_FILES: [&str; 2] = ["LASTA.BIN", "LASTB.BIN"];
 
@@ -186,6 +188,7 @@ mod tests {
         names.extend(PROGRESS_FILES);
         names.extend(SYNC_FILES);
         names.extend(LAST_FILES);
+        names.push(THUMB_DIR);
         let layout = layout_file_name(u16::MAX);
         names.push(&layout);
         for n in names {

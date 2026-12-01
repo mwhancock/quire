@@ -44,3 +44,7 @@
 11. **Power:**
     - Hold Power 0.6 s, or 10 minutes without a press, to switch off. The position is saved, the last-read book's cover is drawn in gray, then GPIO13 (battery latch) is driven low and the chip enters deep sleep for the USB case (`firmware/x4-quire/src/power.rs`, as CrossPoint does).
     - Waking is a fresh boot into the book list.
+
+12. **Cover Grid:**
+    - The default library view; Back switches between it and the list.
+    - 1-bit thumbnails (so moving the selection stays a fast partial refresh), Atkinson dithered as CrossPoint does, made in the background for the whole library while it is on screen (the visible page first) and cached as `QUIRE/THUMB/<hash of path and size>.BIN`, without reading the book to look them up.

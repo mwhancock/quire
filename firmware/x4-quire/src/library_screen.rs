@@ -1,6 +1,9 @@
 //! The book list and reading screens.
 //!
-//! List: Up/Down move one book, Left/Right one screen, Select opens.
+//! Cover grid: Left/Right move one book, Up/Down one row, Select opens, Back
+//! switches to the list.
+//! List: Up/Down move one book, Left/Right one screen, Select opens, Back
+//! switches to the grid.
 //! Reading: Right/Down turn forward, Left/Up back, Back returns to the list.
 //! Holding Power, or leaving the device idle, switches it off showing the
 //! cover of the book last read.
@@ -20,6 +23,7 @@ use embedded_sdmmc::ShortFileName;
 use esp_hal::time::{Duration, Instant};
 use esp_println::println;
 use quire_core::booklist::{self, Move};
+use quire_core::grid::{self, Dir};
 use quire_core::epub::{ByteRead, Epub, Shared};
 use quire_core::layout::PageItem;
 use quire_core::picture::{self, PictureError, Tones};
@@ -27,6 +31,7 @@ use quire_core::reader::Reader;
 use quire_core::text;
 
 use crate::board::{Board, Button};
+use crate::grid_view::{Covers, Indexer};
 use crate::last_book::LastBook;
 use crate::display::{self, Pending, Ssd1677, HEIGHT, WIDTH};
 use crate::power;
@@ -50,6 +55,8 @@ const UPDATES_PER_CLEAN: u32 = 15;
 
 /// Hold the power button this long to switch off.
 const POWER_HOLD: Duration = Duration::from_millis(600);
+/// Leave this long after a press before caching more covers.
+const QUIET_BEFORE_INDEXING: Duration = Duration::from_millis(700);
 /// Switch off after this long without a button press.
 const IDLE_OFF: Duration = Duration::from_secs(10 * 60);
 
@@ -59,6 +66,7 @@ pub(crate) struct Book {
     pub label: String,
     pub dir: Vec<ShortFileName>,
     pub file: ShortFileName,
+    pub size: u32,
 }
 
 pub fn run(board: Board) -> ! {
@@ -83,6 +91,7 @@ pub fn run(board: Board) -> ! {
                 label: booklist::label(entry.name),
                 dir: dir.to_vec(),
                 file: entry.key.clone(),
+                size: entry.size,
             });
         }
     });
@@ -112,6 +121,12 @@ pub fn run(board: Board) -> ! {
     // Reopen the book read last, as if Select had been pressed on it.
     let (mut remembered, reopen) = LastBook::load(card.as_ref(), &books);
     let mut selected = reopen.map_or(0, |(index, _)| index);
+    let mut grid_shown = true;
+    let mut covers = Covers::new();
+    // Caches every book's cover in the background.
+    let mut indexer = Indexer::new(books.len());
+    // Presses seen but not yet acted on.
+    let mut presses: Vec<Button> = Vec::new();
     // The open book, or why the last one could not be opened or turned.
     let mut reading: Option<Reading> = match reopen {
         Some((_, true)) => Some(Reading::Opening),
@@ -135,7 +150,8 @@ pub fn run(board: Board) -> ! {
     loop {
         let tick = Instant::now();
 
-        for button in keys.poll().into_iter().flatten() {
+        presses.extend(keys.poll().into_iter().flatten());
+        for button in presses.drain(..) {
             last_press = Instant::now();
             let raw = keys.raw();
             println!(
@@ -147,19 +163,38 @@ pub fn run(board: Board) -> ! {
             );
             match &mut reading {
                 None => {
-                    let movement = match button {
-                        Button::Up => Move::Up,
-                        Button::Down => Move::Down,
-                        Button::Left => Move::PageUp,
-                        Button::Right => Move::PageDown,
+                    let next = match button {
                         Button::Confirm if !books.is_empty() => {
                             reading = Some(Reading::Opening);
                             version = version.wrapping_add(1);
                             continue;
                         }
-                        _ => continue,
+                        Button::Back => {
+                            grid_shown = !grid_shown;
+                            version = version.wrapping_add(1);
+                            continue;
+                        }
+                        _ if grid_shown => {
+                            let direction = match button {
+                                Button::Left => Dir::Left,
+                                Button::Right => Dir::Right,
+                                Button::Up => Dir::Up,
+                                Button::Down => Dir::Down,
+                                _ => continue,
+                            };
+                            grid::move_selection(selected, books.len(), direction)
+                        }
+                        _ => {
+                            let movement = match button {
+                                Button::Up => Move::Up,
+                                Button::Down => Move::Down,
+                                Button::Left => Move::PageUp,
+                                Button::Right => Move::PageDown,
+                                _ => continue,
+                            };
+                            booklist::step(selected, books.len(), PER_PAGE, movement)
+                        }
                     };
-                    let next = booklist::step(selected, books.len(), PER_PAGE, movement);
                     if next != selected {
                         selected = next;
                         version = version.wrapping_add(1);
@@ -208,7 +243,13 @@ pub fn run(board: Board) -> ! {
         } else if power_armed {
             power_held.get_or_insert_with(Instant::now);
         }
-        if power_held.is_some_and(|t| t.elapsed() >= POWER_HOLD) || last_press.elapsed() >= IDLE_OFF
+        // Covers are cached while the library is on screen: a book being read
+        // needs the memory.
+        let indexing =
+            reading.is_none() && card.is_some() && (!indexer.done() || covers.missing());
+        // Left alone, finish caching before switching off.
+        if power_held.is_some_and(|t| t.elapsed() >= POWER_HOLD)
+            || (!indexing && last_press.elapsed() >= IDLE_OFF)
         {
             break;
         }
@@ -241,6 +282,10 @@ pub fn run(board: Board) -> ! {
                 }
             }
             match &mut reading {
+                None if grid_shown && message.as_str().is_empty() => {
+                    covers.show_page(card.as_ref(), &books, grid::page_of(selected));
+                    covers.draw(&mut epd, &books, selected, indexer.progress());
+                }
                 None => draw_list(&mut epd, &books, selected, message.as_str()),
                 Some(Reading::Open(session)) => draw_page(&mut epd, &mut session.reader, false),
                 Some(Reading::Opening) => {
@@ -270,6 +315,23 @@ pub fn run(board: Board) -> ! {
                 Err(e) => println!("display refresh failed: {e:?}"),
             }
             shown = version;
+        } else if indexing && last_press.elapsed() >= QUIET_BEFORE_INDEXING {
+            // One book at a time while the screen is idle. A press abandons
+            // the work and is acted on first.
+            let mut sampled = Instant::now();
+            let mut keep_going = || {
+                if sampled.elapsed() >= POLL_INTERVAL {
+                    sampled = Instant::now();
+                    presses.extend(keys.poll().into_iter().flatten());
+                }
+                presses.is_empty()
+            };
+            let was_missing = covers.missing();
+            indexer.step(card.as_ref(), &books, &mut covers, &mut keep_going);
+            // Redraw once, when the whole page is ready.
+            if grid_shown && was_missing && !covers.missing() {
+                version = version.wrapping_add(1);
+            }
         } else if powered_since.is_some_and(|t| t.elapsed() >= DISPLAY_IDLE_POWER_OFF) {
             powered_since = None;
             match epd.start_power_off() {
@@ -285,6 +347,8 @@ pub fn run(board: Board) -> ! {
         // Load while the panel shows "Opening..."; nothing is drawn here.
         if opening {
             opening = false;
+            // Reading needs the memory more than the grid does.
+            covers = Covers::new();
             last_read = Some(selected);
             reading = Some(match &card {
                 Some(card) => open_book(card, &books[selected]),

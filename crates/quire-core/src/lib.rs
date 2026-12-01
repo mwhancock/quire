@@ -13,4 +13,5 @@ pub mod picture;
 pub mod reader;
 pub mod store;
 pub mod text;
+pub mod thumbs;
 pub mod transfer;

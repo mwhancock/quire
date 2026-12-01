@@ -358,3 +358,31 @@ fn the_last_read_book_is_remembered_beside_positions() {
         }
     }
 }
+
+#[test]
+fn many_thumbnails_are_stored_and_read_back() {
+    let image: Image = Rc::new(RefCell::new(new_card()));
+    // As many files as a few grid pages, enough to grow the folder.
+    let record = |i: u32| -> Vec<u8> { (0..3500).map(|b| (b * 7 + i) as u8).collect() };
+    mounted(&image, usize::MAX, |v, root| {
+        assert_eq!(progress::load_thumb(v, root, "A.BIN", 4000).unwrap(), None);
+        for i in 0..60 {
+            let name = format!("{i:08X}.BIN");
+            progress::save_thumb(v, root, &name, &record(i)).unwrap();
+        }
+        // Replacing one leaves the others alone.
+        progress::save_thumb(v, root, "00000005.BIN", &record(99)).unwrap();
+    });
+    mounted(&image, 0, |v, root| {
+        for i in 0..60 {
+            let name = format!("{i:08X}.BIN");
+            let expected = record(if i == 5 { 99 } else { i });
+            assert_eq!(
+                progress::load_thumb(v, root, &name, 4000).unwrap(),
+                Some(expected)
+            );
+        }
+    });
+    keep_file_is_intact(&image);
+    fsck(&image);
+}

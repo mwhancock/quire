@@ -16,7 +16,7 @@ pub struct LastBook {
 }
 
 /// The book's 8.3 path, which stays the same until the card is rewritten.
-fn path_of(book: &Book) -> String {
+pub fn path_of(book: &Book) -> String {
     let mut path = String::new();
     for name in &book.dir {
         let _ = write!(path, "{name}/");

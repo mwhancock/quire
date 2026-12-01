@@ -133,15 +133,20 @@ pub enum Tones {
     Two,
     /// The panel's four gray levels, 0 (black) to 3 (white).
     Four,
+    /// Black and white by Atkinson dithering, which drops a quarter of the
+    /// error: solid blacks and whites with little speckle. For thumbnails (as
+    /// CrossPoint makes them).
+    Crisp,
 }
 
-/// Box-average shrinking and Floyd–Steinberg dithering, one row at a time.
+/// Box-average shrinking and error-diffusion dithering, one row at a time.
 struct Shrink {
     src: (usize, usize),
     dst: (usize, usize),
     sums: Vec<u32>,
-    /// Diffused error for this and the next output row (one spare each side).
-    err: [Vec<i16>; 2],
+    /// Diffused error for this and the next two output rows, with two spare
+    /// cells each side.
+    err: [Vec<i16>; 3],
     src_y: usize,
     dst_y: usize,
     rows: u32,
@@ -156,7 +161,11 @@ impl Shrink {
             src,
             dst,
             sums: vec![0; dst.0],
-            err: [vec![0; dst.0 + 2], vec![0; dst.0 + 2]],
+            err: [
+                vec![0; dst.0 + 4],
+                vec![0; dst.0 + 4],
+                vec![0; dst.0 + 4],
+            ],
             src_y: 0,
             dst_y: 0,
             rows: 0,
@@ -182,9 +191,17 @@ impl Shrink {
         for x in 0..dw {
             let width = ((x + 1) * sw / dw - x * sw / dw) as u32;
             let value = (self.sums[x] / (width * self.rows)) as i32;
-            let level = value + i32::from(self.err[0][x + 1]) / 16;
+            let at = x + 2;
+            // Floyd–Steinberg keeps sixteenths, Atkinson whole levels.
+            let carried = i32::from(self.err[0][at]);
+            let level = value
+                + match self.tones {
+                    Tones::Crisp => carried,
+                    _ => carried / 16,
+                };
+            let level = level.clamp(-255, 510);
             let shade = match self.tones {
-                Tones::Two => {
+                Tones::Two | Tones::Crisp => {
                     if level < 128 {
                         0
                     } else {
@@ -194,17 +211,28 @@ impl Shrink {
                 Tones::Four => ((level + 42) / 85).clamp(0, 3),
             };
             let error = (level - shade * 85) as i16;
-            self.err[0][x + 2] += error * 7;
-            self.err[1][x] += error * 3;
-            self.err[1][x + 1] += error * 5;
-            self.err[1][x + 2] += error;
+            let [now, next, after] = &mut self.err;
+            if self.tones == Tones::Crisp {
+                let part = error / 8;
+                now[at + 1] += part;
+                now[at + 2] += part;
+                next[at - 1] += part;
+                next[at] += part;
+                next[at + 1] += part;
+                after[at] += part;
+            } else {
+                now[at + 1] += error * 7;
+                next[at - 1] += error * 3;
+                next[at] += error * 5;
+                next[at + 1] += error;
+            }
             plot(x as u16, self.dst_y as u16, shade as u8);
         }
         self.sums.fill(0);
         self.rows = 0;
         self.dst_y += 1;
-        self.err.swap(0, 1);
-        self.err[1].fill(0);
+        self.err.rotate_left(1);
+        self.err[2].fill(0);
     }
 }
 
@@ -361,6 +389,23 @@ mod tests {
             shrink.row(&[128; 200], &mut |_, _, level| black += u32::from(level == 0));
         }
         assert!((4700..=5300).contains(&black), "{black}");
+    }
+
+    #[test]
+    fn crisp_keeps_solids_clean_and_still_shades_midtones() {
+        let black_share = |gray: u8| {
+            let mut shrink = Shrink::new((100, 100), (100, 100), Tones::Crisp);
+            let mut black = 0u32;
+            for _ in 0..100 {
+                shrink.row(&[gray; 100], &mut |_, _, level| black += u32::from(level == 0));
+            }
+            black / 100
+        };
+        // Near-black and near-white lose their speckle altogether.
+        assert_eq!(black_share(20), 100);
+        assert_eq!(black_share(235), 0);
+        assert!((35..=65).contains(&black_share(128)), "{}", black_share(128));
+        assert!(black_share(80) > black_share(128));
     }
 
     #[test]

@@ -6,6 +6,8 @@
 use core::cell::RefCell;
 use core::ops::ControlFlow;
 
+use alloc::vec::Vec;
+
 use embedded_hal_bus::spi::RefCellDevice;
 use embedded_sdmmc::{
     LfnBuffer, Mode, RawDirectory, RawFile, SdCard, ShortFileName, TimeSource, Timestamp, VolumeIdx, VolumeManager,
@@ -17,7 +19,7 @@ use quire_core::library::{self, DirSource, Entry, ScanStats};
 use quire_core::store::BookId;
 
 use crate::board::{spi_config, SharedSpiDevice, SpiBus, DISPLAY_SPI_HZ};
-use crate::progress::{LastRead, LastStore, ProgressStore};
+use crate::progress::{self, LastRead, LastStore, ProgressStore};
 
 /// SD identification-mode clock limit.
 const INIT_HZ: u32 = 400_000;
@@ -116,6 +118,14 @@ impl Card {
         store
             .save(&self.volumes, self.root, progress)
             .map_err(|_| StorageError::Fat)
+    }
+
+    pub fn load_thumb(&self, name: &str, max: usize) -> Result<Option<Vec<u8>>, StorageError> {
+        progress::load_thumb(&self.volumes, self.root, name, max).map_err(|_| StorageError::Fat)
+    }
+
+    pub fn save_thumb(&self, name: &str, record: &[u8]) -> Result<(), StorageError> {
+        progress::save_thumb(&self.volumes, self.root, name, record).map_err(|_| StorageError::Fat)
     }
 
     pub fn load_last(&self) -> Result<(LastStore, Option<LastRead>), StorageError> {

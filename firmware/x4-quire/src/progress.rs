@@ -1,5 +1,5 @@
-//! Reading state on the card: each book's position, and which book was read
-//! last. **The only code in Quire that writes to the card**, and only inside
+//! Reading state on the card: each book's position, which book was read last,
+//! and cached cover thumbnails. **The only code in Quire that writes to the card**, and only inside
 //! `QUIRE/`.
 //!
 //! Free of `esp-hal` imports so `quire-sim-tests/tests/progress_fat.rs` can
@@ -238,6 +238,47 @@ impl LastStore {
         self.next_seq = self.next_seq.wrapping_add(1);
         Ok(())
     }
+}
+
+/// A cached record in `QUIRE/THUMB/`. `None` if missing or damaged.
+pub fn load_thumb<D, T>(
+    volumes: &VolumeManager<D, T>,
+    root: RawDirectory,
+    name: &str,
+    max: usize,
+) -> Result<Option<Vec<u8>>, Error<D::Error>>
+where
+    D: BlockDevice,
+    T: TimeSource,
+{
+    let names = [store::STATE_DIR, store::THUMB_DIR];
+    let Some(dir) = open_dirs(volumes, root, &names, false)? else {
+        return Ok(None);
+    };
+    let mut buf = alloc::vec![0u8; max + 12];
+    let len = read_file(volumes, dir, name, &mut buf);
+    let _ = volumes.close_dir(dir);
+    Ok(store::decode_slot(&buf[..len?]).map(|(_, record)| record.to_vec()))
+}
+
+/// Thumbnails can be remade, so one checksummed copy is enough.
+pub fn save_thumb<D, T>(
+    volumes: &VolumeManager<D, T>,
+    root: RawDirectory,
+    name: &str,
+    record: &[u8],
+) -> Result<(), Error<D::Error>>
+where
+    D: BlockDevice,
+    T: TimeSource,
+{
+    let names = [store::STATE_DIR, store::THUMB_DIR];
+    let Some(dir) = open_dirs(volumes, root, &names, true)? else {
+        return Err(Error::NotFound);
+    };
+    let result = write_file(volumes, dir, name, &store::encode_slot(0, record));
+    let _ = volumes.close_dir(dir);
+    result
 }
 
 /// Overwrite the start of a file in place, creating it if needed.

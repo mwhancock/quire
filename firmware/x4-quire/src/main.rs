@@ -16,6 +16,7 @@ mod board;
 mod diag;
 mod display;
 mod gray_lut;
+mod grid_view;
 mod last_book;
 mod input;
 mod library_screen;
