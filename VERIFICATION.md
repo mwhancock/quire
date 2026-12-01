@@ -12,7 +12,7 @@ waiver, on **two physical X4 units** and in `cargo test`.
 | Host, memory table | `cargo test -p quire-sim-tests --test memory_budget -- --nocapture --test-threads=1` | `MEM-H*` peak/budget lines |
 | Device suite | `cd firmware/x4-quire && cargo run --release --features diag \| tee diag.log` | `DIAG …` / `MEM …` lines |
 | Device suite + SD write | `cargo run --release --features diag-sd-write` | adds SPI-3. **Scratch card only.** |
-| Bring-up firmware | `cargo run --release` | button test screen (used by BTN-M*) |
+| Firmware | `cargo run --release` | book list; logs each press (used by BTN-M*) |
 | Static RAM | `size -A target/riscv32imc-unknown-none-elf/release/x4-quire` | `.data`/`.bss`/`.stack` |
 
 Triage a device log:
@@ -57,7 +57,7 @@ falls back to `MANUAL`: fill in those verdicts from the screen.
 | DSP-1 | DEV-OP | Text screen: block in **top-left**, text upright and not mirrored, even border, no stripes or speckles | Confirm. Wrong orientation → fix `display::to_native` only. |
 | DSP-2 | DEV-AUTO | 20 partial refreshes of a 200×80 counter | min and max within **50–1500 ms**, `errors=0` |
 | DSP-2 | DEV-OP | Only the counter changes; the rest of the screen does not flash | Confirm |
-| DSP-3 | DEV-OP | Ghosting: a 240×240 box flips black/white 10× by partial refresh, then shows a checker | Ghosting acceptable after 21 partials. The verdict sets `PARTIALS_PER_FULL` in `main.rs` (currently 20): lower it if this fails. |
+| DSP-3 | DEV-OP | Ghosting: a 240×240 box flips black/white 10× by partial refresh, then shows a checker | Ghosting acceptable after 21 partials. The verdict sets `PARTIALS_PER_FULL` in `library_screen.rs` (currently 10): lower it if this fails. |
 | DSP-3 | DEV-OP | Full refresh afterwards | No residual ghost image |
 | DSP-4 | DEV-AUTO | 3× `sleep()` → 1 s → full refresh (the driver re-inits on wake) | Each `wake cycle` within the full-refresh window |
 | DSP-4 | DEV-OP | Partial refresh **straight after** wake | No garbage or inverted region. **Unverified hardware behaviour** (F11): `init()` pulses RST; if RAM 0x26 is not retained, this fails, and the driver must force a full refresh after wake. |
@@ -100,7 +100,7 @@ needed, then re-run all BTN checks.
 | BTN-2 | — | Calibration quality | `margin` ≥ 100 counts for every key (gap to the nearest other window or idle). `transitions` > 2 means bounce that the debounce absorbed. |
 | BTN-2 | DEV-AUTO | Power key | Confirms the **unverified** active-low + pull-up assumption for GPIO3 |
 | BTN-3 | DEV-AUTO | Hold Left+Right together (same ladder) | No phantom third key (`phantom=false`). A resistor ladder can't report chords; anything other than Left or Right is a FAIL. |
-| BTN-M1 | DEV-MAN | Bring-up firmware: 10 rapid taps in 3 s on each key | `Presses:` counter +10 per key |
+| BTN-M1 | DEV-MAN | Normal firmware: 10 rapid taps in 3 s on each key, including while the screen is refreshing | 10 `press:` serial lines per key |
 | BTN-M2 | DEV-MAN | Hold a key for 5 s | Exactly one press |
 | PWR-1 | DEV-AUTO | Battery ADC (32-sample average) and USB-detect level | FAIL if any sample is 0 or 4095 (floating, shorted or saturating divider); otherwise INFO |
 | PWR-2 | DEV-AUTO | Unplug USB and re-plug within 30 s. Serial drops while unplugged, so the result is also shown on screen. | ≥2 edges, ends at the starting level. Logs the battery raw value on USB vs unplugged. |

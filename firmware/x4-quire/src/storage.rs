@@ -11,7 +11,6 @@ use embedded_sdmmc::{
     TimeSource, Timestamp, VolumeIdx, VolumeManager,
 };
 use esp_hal::{delay::Delay, gpio::Output};
-use esp_println::println;
 use quire_core::library::{self, DirSource, Entry, ScanStats};
 
 use crate::board::{spi_config, SharedSpiDevice, SpiBus, DISPLAY_SPI_HZ};
@@ -151,7 +150,7 @@ impl DirSource for Fat {
     }
 }
 
-/// Initialise the card, log every EPUB found and return the totals.
+/// Initialise the card, pass every EPUB to `on_book` and return the totals.
 ///
 /// Takes ownership of SD_CS for the rest of the program: the returned guard
 /// must stay alive so the card remains deselected while the display is used.
@@ -159,6 +158,7 @@ pub fn scan_card(
     bus: &'static RefCell<SpiBus>,
     cs: Output<'static>,
     delay: Delay,
+    on_book: &mut dyn FnMut(&[ShortFileName], &Entry<'_, ShortFileName>),
 ) -> (Option<impl Sized>, Result<ScanStats, StorageError>) {
     let card = match init_card(bus, cs, delay) {
         Ok(card) => card,
@@ -172,8 +172,6 @@ pub fn scan_card(
         return (Some(volumes), Err(StorageError::Fat));
     };
     let mut fat = Fat { volumes, root };
-    let stats = library::scan(&mut fat, &mut |_, book| {
-        println!("book: {} ({} bytes)", book.name, book.size);
-    });
+    let stats = library::scan(&mut fat, on_book);
     (Some(fat.volumes), stats)
 }

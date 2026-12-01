@@ -112,6 +112,23 @@ fn to_native(px: u32, py: u32) -> (u32, u32) {
     (py, NATIVE_H - 1 - px)
 }
 
+/// A panel operation that has been started and not yet finished. Do not draw
+/// or send anything else to the panel until it is passed to `finish`.
+#[must_use]
+pub struct Pending {
+    /// Window to copy into the "previous" RAM once the panel is idle.
+    sync_prev: Option<NativeWindow>,
+    timeout_ms: u32,
+    what: &'static str,
+}
+
+impl Pending {
+    #[allow(dead_code)] // the diag build only uses the blocking calls
+    pub fn timeout_ms(&self) -> u32 {
+        self.timeout_ms
+    }
+}
+
 pub struct Ssd1677<'a, SPI, DC, RST, BUSY, D> {
     spi: SPI,
     dc: DC,
@@ -194,8 +211,15 @@ where
 
     // ── Refresh ─────────────────────────────────────────────────────────────
 
-    /// Full-waveform refresh of the whole panel (clears ghosting, ~1-2 s).
+    /// Full-waveform refresh of the whole panel (clears ghosting, ~4 s).
+    #[allow(dead_code)] // blocking form, used by the diag build
     pub fn refresh_full(&mut self) -> Result<(), Error<SPI::Error>> {
+        let pending = self.start_full()?;
+        self.finish(pending)
+    }
+
+    /// `refresh_full` without waiting for the panel.
+    pub fn start_full(&mut self) -> Result<Pending, Error<SPI::Error>> {
         self.ensure_awake()?;
         let win = NativeWindow::FULL;
         self.write_window(cmd::WRITE_RAM_BW, win)?;
@@ -206,15 +230,31 @@ where
         // Clock+analog on, load temp+LUT, display mode 1, then power down.
         self.command(cmd::UPDATE_CTRL2, &[0xF7])?;
         self.command(cmd::MASTER_ACTIVATION, &[])?;
-        self.wait_idle(FULL_REFRESH_TIMEOUT_MS, "full refresh")
+        Ok(Pending {
+            sync_prev: None,
+            timeout_ms: FULL_REFRESH_TIMEOUT_MS,
+            what: "full refresh",
+        })
     }
 
     /// Fast partial refresh of the portrait `area` (whole-byte aligned on the
     /// native X axis). Leaves the analog supply on for quick follow-ups; call
     /// `power_off()` once the screen is idle.
+    #[allow(dead_code)] // blocking form, used by the diag build
     pub fn refresh_partial(&mut self, area: &Rectangle) -> Result<(), Error<SPI::Error>> {
+        match self.start_partial(area)? {
+            Some(pending) => self.finish(pending),
+            None => Ok(()),
+        }
+    }
+
+    /// `refresh_partial` without waiting. `None`: `area` is off screen.
+    pub fn start_partial(
+        &mut self,
+        area: &Rectangle,
+    ) -> Result<Option<Pending>, Error<SPI::Error>> {
         let Some(win) = NativeWindow::from_portrait(area) else {
-            return Ok(());
+            return Ok(None);
         };
         self.ensure_awake()?;
         self.write_window(cmd::WRITE_RAM_BW, win)?;
@@ -223,18 +263,47 @@ where
         // Clock+analog on, load temp+LUT, display mode 2, keep power on.
         self.command(cmd::UPDATE_CTRL2, &[0xFC])?;
         self.command(cmd::MASTER_ACTIVATION, &[])?;
-        self.wait_idle(PARTIAL_REFRESH_TIMEOUT_MS, "partial refresh")?;
-        self.write_window(cmd::WRITE_RAM_PREV, win)
+        Ok(Some(Pending {
+            sync_prev: Some(win),
+            timeout_ms: PARTIAL_REFRESH_TIMEOUT_MS,
+            what: "partial refresh",
+        }))
     }
 
     /// Turn off the clock and analog supply left on by `refresh_partial`.
     pub fn power_off(&mut self) -> Result<(), Error<SPI::Error>> {
+        match self.start_power_off()? {
+            Some(pending) => self.finish(pending),
+            None => Ok(()),
+        }
+    }
+
+    /// `power_off` without waiting. `None`: the panel is in deep sleep.
+    pub fn start_power_off(&mut self) -> Result<Option<Pending>, Error<SPI::Error>> {
         if self.asleep {
-            return Ok(());
+            return Ok(None);
         }
         self.command(cmd::UPDATE_CTRL2, &[0x83])?;
         self.command(cmd::MASTER_ACTIVATION, &[])?;
-        self.wait_idle(RESET_TIMEOUT_MS, "power off")
+        Ok(Some(Pending {
+            sync_prev: None,
+            timeout_ms: RESET_TIMEOUT_MS,
+            what: "power off",
+        }))
+    }
+
+    /// Whether the panel is still working on a started operation.
+    pub fn is_busy(&mut self) -> Result<bool, Error<SPI::Error>> {
+        self.busy.is_high().map_err(|_| Error::Pin)
+    }
+
+    /// Wait (if still needed) for a started operation and complete it.
+    pub fn finish(&mut self, pending: Pending) -> Result<(), Error<SPI::Error>> {
+        self.wait_idle(pending.timeout_ms, pending.what)?;
+        match pending.sync_prev {
+            Some(win) => self.write_window(cmd::WRITE_RAM_PREV, win),
+            None => Ok(()),
+        }
     }
 
     /// Deep sleep (RAM retained only by our framebuffer). Needs `init()` to wake.

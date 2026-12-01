@@ -1,6 +1,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 extern crate alloc;
 
+pub mod booklist;
 pub mod cache;
 pub mod epub;
 pub mod grid;
