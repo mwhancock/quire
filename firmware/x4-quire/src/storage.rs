@@ -1,20 +1,23 @@
-//! SD card access on the shared SPI bus: FAT, **read-only** for now.
+//! SD card access on the shared SPI bus (FAT).
 //!
-//! Every block write is refused, so nothing here can alter the card.
+//! Books are only ever opened read-only. The one thing that writes is
+//! `progress.rs`, inside `QUIRE/`.
 
 use core::cell::RefCell;
 use core::ops::ControlFlow;
 
 use embedded_hal_bus::spi::RefCellDevice;
 use embedded_sdmmc::{
-    Block, BlockCount, BlockDevice, BlockIdx, LfnBuffer, Mode, RawDirectory, RawFile, SdCard,
-    ShortFileName, TimeSource, Timestamp, VolumeIdx, VolumeManager,
+    LfnBuffer, Mode, RawDirectory, RawFile, SdCard, ShortFileName, TimeSource, Timestamp, VolumeIdx, VolumeManager,
 };
 use esp_hal::{delay::Delay, gpio::Output};
+use quire_core::cache::ReadingProgress;
 use quire_core::epub::{EpubError, Source};
 use quire_core::library::{self, DirSource, Entry, ScanStats};
+use quire_core::store::BookId;
 
 use crate::board::{spi_config, SharedSpiDevice, SpiBus, DISPLAY_SPI_HZ};
+use crate::progress::ProgressStore;
 
 /// SD identification-mode clock limit.
 const INIT_HZ: u32 = 400_000;
@@ -33,43 +36,13 @@ pub enum StorageError {
     Fat,
 }
 
-/// Refuses all writes.
-struct ReadOnly(Sd);
-
-#[derive(Debug)]
-struct DeviceError;
-
-impl core::fmt::Display for DeviceError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("SD block access failed or refused")
-    }
-}
-
-impl core::error::Error for DeviceError {}
-
-impl BlockDevice for ReadOnly {
-    type Error = DeviceError;
-
-    fn read(&self, blocks: &mut [Block], start: BlockIdx) -> Result<(), DeviceError> {
-        self.0.read(blocks, start).map_err(|_| DeviceError)
-    }
-
-    fn write(&self, _: &[Block], _: BlockIdx) -> Result<(), DeviceError> {
-        Err(DeviceError)
-    }
-
-    fn num_blocks(&self) -> Result<BlockCount, DeviceError> {
-        self.0.num_blocks().map_err(|_| DeviceError)
-    }
-}
-
-/// The board has no clock; timestamps only matter for writes.
+/// The board has no real-time clock, so files get a fixed date.
 struct NoClock;
 
 impl TimeSource for NoClock {
     fn get_timestamp(&self) -> Timestamp {
         Timestamp {
-            year_since_1970: 0,
+            year_since_1970: 56,
             zero_indexed_month: 0,
             zero_indexed_day: 0,
             hours: 0,
@@ -105,7 +78,7 @@ fn init_card(
 /// A mounted card. Holds SD_CS, so it must live as long as the display is
 /// in use.
 pub struct Card {
-    volumes: VolumeManager<ReadOnly, NoClock>,
+    volumes: VolumeManager<Sd, NoClock>,
     root: RawDirectory,
 }
 
@@ -125,6 +98,24 @@ impl Card {
         if dir != self.root {
             let _ = self.volumes.close_dir(dir);
         }
+    }
+
+    /// The saved position of a book, and where to save the next one.
+    pub fn load_progress(
+        &self,
+        id: BookId,
+    ) -> Result<(ProgressStore, Option<ReadingProgress>), StorageError> {
+        ProgressStore::load(&self.volumes, self.root, id).map_err(|_| StorageError::Fat)
+    }
+
+    pub fn save_progress(
+        &self,
+        store: &mut ProgressStore,
+        progress: &ReadingProgress,
+    ) -> Result<(), StorageError> {
+        store
+            .save(&self.volumes, self.root, progress)
+            .map_err(|_| StorageError::Fat)
     }
 
     /// Open a file found by the scan.
@@ -230,7 +221,7 @@ pub fn scan_card(
         Ok(sd) => sd,
         Err(e) => return (None, Err(e)),
     };
-    let volumes: VolumeManager<_, _> = VolumeManager::new(ReadOnly(sd), NoClock);
+    let volumes: VolumeManager<_, _> = VolumeManager::new(sd, NoClock);
     let root = volumes
         .open_raw_volume(VolumeIdx(0))
         .and_then(|v| volumes.open_root_dir(v));

@@ -79,6 +79,8 @@
             nixpkgs.legacyPackages.${system}.gnumake
             # Flash + serial monitor for the ESP32-C3 (used by the cargo runner).
             nixpkgs.legacyPackages.${system}.espflash
+            # mkfs.fat / fsck.fat for the progress_fat tests.
+            nixpkgs.legacyPackages.${system}.dosfstools
           ];
 
           shellHook = ''

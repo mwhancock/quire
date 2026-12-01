@@ -18,13 +18,13 @@ use embedded_sdmmc::ShortFileName;
 use esp_hal::time::{Duration, Instant};
 use esp_println::println;
 use quire_core::booklist::{self, Move};
-use quire_core::epub::Epub;
-use quire_core::layout::{LayoutConfig, PageItem};
+use quire_core::layout::PageItem;
 use quire_core::reader::Reader;
 use quire_core::text;
 
 use crate::board::{Board, Button};
 use crate::display::{Pending, Ssd1677, HEIGHT, WIDTH};
+use crate::session::Session;
 use crate::storage::{self, BookFile, Card};
 use crate::{Epd, LineBuf, FRAMEBUFFER};
 
@@ -141,21 +141,27 @@ pub fn run(board: Board) -> ! {
                 }
                 Some(state) => match button {
                     Button::Back => {
+                        if let Reading::Open(session) = state {
+                            session.save();
+                        }
                         reading = None;
                         version = version.wrapping_add(1);
                     }
                     Button::Right | Button::Down | Button::Left | Button::Up => {
-                        let Reading::Open(reader) = state else {
+                        let Reading::Open(session) = state else {
                             continue;
                         };
                         let started = Instant::now();
                         let turned = if matches!(button, Button::Right | Button::Down) {
-                            reader.forward()
+                            session.reader.forward()
                         } else {
-                            reader.back()
+                            session.reader.back()
                         };
                         match turned {
-                            Ok(true) => version = version.wrapping_add(1),
+                            Ok(true) => {
+                                session.turned();
+                                version = version.wrapping_add(1);
+                            }
                             Ok(false) => {}
                             Err(e) => {
                                 println!("page turn failed: {e:?}");
@@ -185,7 +191,7 @@ pub fn run(board: Board) -> ! {
         } else if shown != version {
             match &reading {
                 None => draw_list(&mut epd, &books, selected, message.as_str()),
-                Some(Reading::Open(reader)) => draw_page(&mut epd, reader),
+                Some(Reading::Open(session)) => draw_page(&mut epd, &session.reader),
                 Some(Reading::Opening) => {
                     draw_notice(&mut epd, &books[selected].label, "Opening...");
                     opening = true;
@@ -221,6 +227,10 @@ pub fn run(board: Board) -> ! {
             }
         }
 
+        if let Some(Reading::Open(session)) = &mut reading {
+            session.tick();
+        }
+
         // Load while the panel shows "Opening..."; nothing is drawn here.
         if opening {
             opening = false;
@@ -237,30 +247,24 @@ pub fn run(board: Board) -> ! {
 
 enum Reading<'a> {
     Opening,
-    Open(Box<Reader<BookFile<'a>>>),
+    Open(Box<Session<'a>>),
     Failed(&'static str),
 }
 
 fn open_book<'a>(card: &'a Card, book: &Book) -> Reading<'a> {
     println!("open: {}", book.label);
     let started = Instant::now();
-    let file = match card.open(&book.dir, &book.file) {
-        Ok(file) => file,
-        Err(e) => {
+    let session = card
+        .open(&book.dir, &book.file)
+        .map_err(|e| {
             println!("open failed: {e:?}");
-            return Reading::Failed("Could not read the file");
-        }
-    };
-    let reader = Epub::open(file)
-        .map_err(Into::into)
-        .and_then(|epub| Reader::new(epub, LayoutConfig::default()));
+            "Could not read the file"
+        })
+        .and_then(|file| Session::open(card, file));
     log_cost("open", started);
-    match reader {
-        Ok(reader) => Reading::Open(Box::new(reader)),
-        Err(e) => {
-            println!("open failed: {e:?}");
-            Reading::Failed("Could not open this book")
-        }
+    match session {
+        Ok(session) => Reading::Open(Box::new(session)),
+        Err(why) => Reading::Failed(why),
     }
 }
 

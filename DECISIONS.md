@@ -26,3 +26,8 @@
 
 7. **Book ID From Size + Both Ends:**
    - Hash the file size plus the first and last 64 KB, so indexing never reads whole books. An edit that changes neither is not detected.
+
+8. **Saving the Reading Position:**
+   - `firmware/x4-quire/src/progress.rs` is the only code that writes to the card, and only inside `QUIRE/CACHE/<book>/`.
+   - Saved after 2 s without a page turn and on Back, so quick turning is never delayed by card writes.
+   - A power cut during first-time folder creation can leave a broken folder. It is detected (no `.` entry) and never written through.

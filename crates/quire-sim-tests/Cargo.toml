@@ -7,3 +7,7 @@ edition.workspace = true
 quire-core = { path = "../quire-core" }
 tempfile = "3"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+
+[dev-dependencies]
+# The FAT driver the firmware uses, to test `progress.rs` on the host.
+embedded-sdmmc = { version = "0.10.0", default-features = false }

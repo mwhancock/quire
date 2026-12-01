@@ -41,3 +41,23 @@ fn forward_to_the_end_and_back_retraces_every_page() {
     assert!(!r.back().unwrap());
     assert_eq!(&here(&r), &trail[0]);
 }
+
+#[test]
+fn reopening_at_any_saved_position_shows_the_same_page() {
+    let book = rich_epub("Resume", 2);
+    let cfg = LayoutConfig::default();
+    let open = || Epub::open(SliceSource(&book)).unwrap();
+    let mut r = Reader::new(open(), cfg).unwrap();
+    loop {
+        let (chapter, page, offset) = r.position().unwrap();
+        let again = Reader::resume(open(), cfg, chapter, page, offset).unwrap();
+        assert_eq!(again.position(), r.position());
+        assert_eq!(again.current(), r.current());
+        if !r.forward().unwrap() {
+            break;
+        }
+    }
+    // A chapter that no longer exists starts the book over.
+    let gone = Reader::resume(open(), cfg, 99, 0, 0).unwrap();
+    assert_eq!((gone.chapter(), gone.page()), (0, 0));
+}

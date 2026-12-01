@@ -17,10 +17,12 @@ mod diag;
 mod display;
 mod input;
 mod library_screen;
+mod progress;
 #[cfg(feature = "diag")]
 mod mem;
 #[cfg(feature = "diag")]
 mod sdprobe;
+mod session;
 mod storage;
 
 extern crate alloc;
