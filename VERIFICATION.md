@@ -57,7 +57,7 @@ falls back to `MANUAL`: fill in those verdicts from the screen.
 | DSP-1 | DEV-OP | Text screen: block in **top-left**, text upright and not mirrored, even border, no stripes or speckles | Confirm. Wrong orientation → fix `display::to_native` only. |
 | DSP-2 | DEV-AUTO | 20 partial refreshes of a 200×80 counter | min and max within **50–1500 ms**, `errors=0` |
 | DSP-2 | DEV-OP | Only the counter changes; the rest of the screen does not flash | Confirm |
-| DSP-3 | DEV-OP | Ghosting: a 240×240 box flips black/white 10× by partial refresh, then shows a checker | Ghosting acceptable after 21 partials. The verdict sets `PARTIALS_PER_FULL` in `library_screen.rs` (currently 10): lower it if this fails. |
+| DSP-3 | DEV-OP | Ghosting: a 240×240 box flips black/white 10× by partial refresh, then shows a checker | Ghosting acceptable after 21 partials. The verdict sets `UPDATES_PER_CLEAN` in `library_screen.rs` (currently 15, using a half refresh): lower it if ghosting is bad in normal use. |
 | DSP-3 | DEV-OP | Full refresh afterwards | No residual ghost image |
 | DSP-4 | DEV-AUTO | 3× `sleep()` → 1 s → full refresh (the driver re-inits on wake) | Each `wake cycle` within the full-refresh window |
 | DSP-4 | DEV-OP | Partial refresh **straight after** wake | No garbage or inverted region. **Unverified hardware behaviour** (F11): `init()` pulses RST; if RAM 0x26 is not retained, this fails, and the driver must force a full refresh after wake. |
@@ -252,8 +252,8 @@ radio stack owns most of the heap then).
 | MEM-H4 | Grid page, 9 thumbnails decoded one at a time | 3,468 B | 8 KB | pass |
 | MEM-H5 | EPUB open + paginate 3 chapters | 47,028 B | 64 KB | pass |
 | MEM-H5b | Paginate a 2000-paragraph chapter (174 pages) vs 5 pages | 46,692 vs 46,278 B | flat | pass (bounded) |
-| MEM-H6 | `Epub::open`, 100-item spine | 64,448 B | 64 KB | pass, **at the limit** |
-| MEM-H6b | `Epub::open`, 300-item spine | **120,929 B** | 64 KB | `ignored` F7 |
+| MEM-H6 | `Epub::open`, 100-item spine | see test output | 64 KB | pass |
+| MEM-H6b | `Epub::open`, 300-item spine | **73,557 B** | 64 KB | `ignored` F7 |
 | MEM-H7 | Multipart stream, 64 KB and 1 MB uploads | 296 B both | 8 KB | pass (size-independent) |
 | MEM-H8 | Hardcover request + parse + 16-entry queue | 1,681 B | 8 KB | pass |
 
@@ -269,7 +269,7 @@ radio stack owns most of the heap then).
 | F4 | High | `MpParser` accepts a part with no filename, doesn't sanitize paths, and rejects `.EPUB` | XFER-H2/H4 | Firmware applies `support::sanitize_filename`, or move that rule into core |
 | F5 | Medium | Cache records carry no checksum: an in-record byte flip decodes as different text | E2E-5 `FlipMiddle` | CRC32 per record in `CACHE_VERSION` 2 |
 | F6 | Medium | Floyd–Steinberg keeps a full-frame `i16` error buffer | MEM-H1 FS | Two-row error buffer, or Bayer for covers |
-| F7 | Medium | `Epub::open` holds every manifest/spine entry as owned Strings | MEM-H6/H6b | Store spine as zip-entry indices; drop manifest strings early |
+| F7 | Medium | `Epub::open` holds every spine path as an owned String (the manifest is no longer kept) | MEM-H6b; worst real book 79 KB host peak, was 380 KB | Store spine as zip-entry indices |
 | F8 | Low | EPUB metadata keeps up to 256 B, but `BookMeta` rejects > 96 B (`TooLong`) | — | Indexer truncates, as `support` does |
 | F9 | Medium | No persisted mapping from book hash to Hardcover id | SYNC-D1 | Cache record for the lookup result |
 | F10 | **Blocker** | Firmware has no heap allocator, storage or net layer; `quire-core` needs `alloc` | `storage.rs`/`net.rs` are empty | Heap allocator + `storage.rs` + `net.rs`; unblocks every BLOCKED row |

@@ -19,16 +19,9 @@ pub fn label(file_name: &str) -> String {
         _ => stem,
     };
 
-    let mut out = String::new();
-    let mut chars = title.trim().chars().map(|c| match c {
-        '\u{2018}' | '\u{2019}' => '\'',
-        '\u{201C}' | '\u{201D}' => '"',
-        '\u{2010}'..='\u{2015}' => '-',
-        ' '..='~' | '\u{A0}'..='\u{FF}' => c,
-        _ => '?',
-    });
-    out.extend(chars.by_ref().take(LABEL_CHARS));
-    if chars.next().is_some() {
+    let mut out = crate::text::to_glyphs(title.trim());
+    if let Some((cut, _)) = out.char_indices().nth(LABEL_CHARS) {
+        out.truncate(cut);
         for _ in 0..3 {
             out.pop();
         }

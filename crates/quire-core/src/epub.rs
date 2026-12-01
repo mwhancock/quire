@@ -18,7 +18,6 @@ use miniz_oxide::inflate::core::{decompress, DecompressorOxide};
 use miniz_oxide::inflate::TINFLStatus;
 
 pub const MAX_SPINE: usize = u16::MAX as usize;
-const MAX_MANIFEST: usize = 4096;
 const WINDOW: usize = 32 * 1024;
 const IN_BUF: usize = 512;
 const XML_BUF: usize = 256;
@@ -766,14 +765,6 @@ pub struct Metadata {
 pub struct SpineItem {
     /// Archive path of the XHTML document.
     pub path: String,
-    pub media_type: String,
-}
-
-struct ManifestItem {
-    id: String,
-    href: String,
-    media_type: String,
-    properties: String,
 }
 
 fn truncate_utf8(s: &mut String, max: usize) {
@@ -838,9 +829,9 @@ impl<S: Source> Epub<S> {
             .ok_or(EpubError::Missing("opf"))?;
         let mut xml = XmlReader::new(EntryReader::new(&mut self.src, &e)?);
 
-        let mut manifest: Vec<ManifestItem> = Vec::new();
         let mut idrefs: Vec<String> = Vec::new();
         let mut cover_id: Option<String> = None;
+        let mut cover_by_property: Option<String> = None;
         let mut title = String::new();
         let mut author = String::new();
         // Which metadata text we are inside: 1 = title, 2 = creator.
@@ -859,16 +850,12 @@ impl<S: Source> Epub<S> {
                         }
                     }
                     "item" => {
-                        if manifest.len() >= MAX_MANIFEST {
-                            return Err(EpubError::Unsupported("manifest too large"));
+                        let is_cover = XmlEvent::attr(&attrs, "properties")
+                            .is_some_and(|p| p.split_ascii_whitespace().any(|p| p == "cover-image"));
+                        if is_cover && cover_by_property.is_none() {
+                            cover_by_property =
+                                XmlEvent::attr(&attrs, "href").map(|h| resolve_path(&base, h));
                         }
-                        let g = |k| String::from(XmlEvent::attr(&attrs, k).unwrap_or(""));
-                        manifest.push(ManifestItem {
-                            id: g("id"),
-                            href: g("href"),
-                            media_type: g("media-type"),
-                            properties: g("properties"),
-                        });
                     }
                     "itemref" => {
                         if idrefs.len() >= MAX_SPINE {
@@ -901,30 +888,46 @@ impl<S: Source> Epub<S> {
         truncate_utf8(&mut title, MAX_META);
         truncate_utf8(&mut author, MAX_META);
 
-        let cover_item = cover_id
-            .as_deref()
-            .and_then(|id| manifest.iter().find(|m| m.id == id))
-            .or_else(|| {
-                manifest
-                    .iter()
-                    .find(|m| m.properties.split_ascii_whitespace().any(|p| p == "cover-image"))
-            });
-        let cover = cover_item.map(|m| resolve_path(&base, &m.href));
-
         if idrefs.is_empty() {
             return Err(EpubError::Missing("spine"));
         }
-        for r in &idrefs {
-            if let Some(m) = manifest.iter().find(|m| &m.id == r) {
-                self.spine.push(SpineItem {
-                    path: resolve_path(&base, &m.href),
-                    media_type: m.media_type.clone(),
-                });
+        // Second pass: resolve only the ids that are needed. A manifest can
+        // list thousands of images and fonts, far too many to keep in RAM.
+        let mut paths: Vec<Option<String>> = Vec::new();
+        paths.resize_with(idrefs.len(), || None);
+        let mut cover_by_id: Option<String> = None;
+        let mut xml = XmlReader::new(EntryReader::new(&mut self.src, &e)?);
+        while let Some(ev) = xml.next_event()? {
+            let XmlEvent::Start { name, attrs, .. } = ev else {
+                continue;
+            };
+            if name != "item" {
+                continue;
+            }
+            let id = XmlEvent::attr(&attrs, "id").unwrap_or("");
+            let href = XmlEvent::attr(&attrs, "href").unwrap_or("");
+            if cover_by_id.is_none() && cover_id.as_deref() == Some(id) {
+                cover_by_id = Some(resolve_path(&base, href));
+            }
+            // The first manifest item with an id wins.
+            for (r, path) in idrefs.iter().zip(&mut paths) {
+                if path.is_none() && r == id {
+                    *path = Some(resolve_path(&base, href));
+                }
             }
         }
+        drop(xml);
+        drop(idrefs);
+
+        self.spine = paths
+            .into_iter()
+            .flatten()
+            .map(|path| SpineItem { path })
+            .collect();
         if self.spine.is_empty() {
             return Err(EpubError::Missing("spine items"));
         }
+        let cover = cover_by_id.or(cover_by_property);
         self.metadata = Metadata { title, author, cover };
         Ok(())
     }

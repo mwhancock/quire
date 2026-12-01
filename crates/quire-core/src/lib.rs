@@ -9,5 +9,7 @@ pub mod hardcover;
 pub mod image_ops;
 pub mod layout;
 pub mod library;
+pub mod reader;
 pub mod store;
+pub mod text;
 pub mod transfer;

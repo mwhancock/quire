@@ -44,6 +44,7 @@ mod cmd {
     pub const DATA_ENTRY_MODE: u8 = 0x11;
     pub const SW_RESET: u8 = 0x12;
     pub const TEMP_SENSOR: u8 = 0x18;
+    pub const WRITE_TEMP: u8 = 0x1A;
     pub const MASTER_ACTIVATION: u8 = 0x20;
     pub const UPDATE_CTRL1: u8 = 0x21;
     pub const UPDATE_CTRL2: u8 = 0x22;
@@ -234,6 +235,28 @@ where
             sync_prev: None,
             timeout_ms: FULL_REFRESH_TIMEOUT_MS,
             what: "full refresh",
+        })
+    }
+
+    /// Whole-panel clean in about half the time of `start_full`: telling the
+    /// controller the panel is hot (90 C) selects a shorter waveform. Sequence
+    /// as used by CrossPoint on the X4 (freeink-sdk `Ssd1677Driver`).
+    #[allow(dead_code)] // the diag build measures the full waveform only
+    pub fn start_half(&mut self) -> Result<Pending, Error<SPI::Error>> {
+        self.ensure_awake()?;
+        let win = NativeWindow::FULL;
+        self.write_window(cmd::WRITE_RAM_BW, win)?;
+        self.write_window(cmd::WRITE_RAM_PREV, win)?;
+        self.command(cmd::UPDATE_CTRL1, &[0x40, 0x00])?;
+        self.command(cmd::BORDER_WAVEFORM, &[0xC0])?;
+        self.command(cmd::WRITE_TEMP, &[0x5A])?;
+        // Like the full sequence, but without reading the temperature sensor.
+        self.command(cmd::UPDATE_CTRL2, &[0xD7])?;
+        self.command(cmd::MASTER_ACTIVATION, &[])?;
+        Ok(Pending {
+            sync_prev: None,
+            timeout_ms: FULL_REFRESH_TIMEOUT_MS,
+            what: "half refresh",
         })
     }
 
